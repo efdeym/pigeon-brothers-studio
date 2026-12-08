@@ -683,7 +683,7 @@ def cards_from_entries(entries: list[dict]) -> list[dict]:
 def buzz(title: str, year: int, model: str) -> dict:
     if DDGS is None:
         raise RuntimeError("the 'ddgs' package is not installed (pip install ddgs)")
-    hits = list(DDGS().text(f"{title} {year} film review what audiences think", max_results=6) or [])
+    hits = list(DDGS().text(f"{title} {year} film reviews", max_results=6) or [])
     if not hits:
         return {"summary": "", "sources": []}
     snippets = "\n".join(f"- {h.get('title', '')}: {h.get('body', '')}" for h in hits)

@@ -207,8 +207,10 @@ def recommend(body: RecommendIn):
 
     exclude = set(body.exclude_ids) | db.excluded_ids()
     try:
-        cands, dropped, used_web = rec.gather(vec, filters, locked_keys, exclude, body.count,
-                                              body.web, k=max(8, body.count * 2))
+        cands, dropped, used_web, web_note = rec.gather(
+    vec, filters, locked_keys, exclude, body.count,
+    body.web, k=max(8, body.count * 2)
+)
     except Exception as err:  # noqa: BLE001
         raise HTTPException(503, f"Film index not ready: run python ingest.py ({err})") from err
     if not cands:
@@ -241,7 +243,7 @@ def buzz(title: str, year: int = 0, lang: str = "English", model: str | None = N
     if not m:
         raise HTTPException(503, "No chat model found.")
     try:
-        return rec.buzz(title, year, m, lang)  # no pre-check: show the real error if it fails
+        return rec.buzz(title, year, m) # no pre-check: show the real error if it fails
     except Exception as err:  # noqa: BLE001
         raise HTTPException(502, f"Web search failed: {err}") from err
 
