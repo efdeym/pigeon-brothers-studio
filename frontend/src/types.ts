@@ -1,0 +1,113 @@
+export interface Title {
+  id: string;
+  tmdb_id: number;
+  title: string;
+  year: number;
+  rating: number;
+  runtime: number;
+  genres: string[];
+  countries: string[];
+  cert: string;
+  director: string;
+  cast: string[];
+  imdb_id: string;
+  imdb_rating: number | null;
+  why: string;
+  synopsis: string;
+  overview: string;
+  poster_slot: number;
+  poster: string | null;
+  source: "local" | "web";
+}
+
+export interface Ticket {
+  date: string;
+  seat: string;
+}
+
+export interface RecommendResponse {
+  archetype: string;
+  intro: string;
+  relaxed: boolean;
+  dropped: string[];
+  used_web: boolean;
+  web_note: string;
+  query: string;
+  picks: Title[];
+  ticket: Ticket;
+}
+
+export interface Filters {
+  max_runtime?: number;
+  min_year?: number;
+  max_year?: number;
+  min_rating?: number;
+  genres?: string[];
+  exclude_genres?: string[];
+  country?: string;
+  person?: string;
+  max_cert?: string;
+}
+
+export interface RecommendBody {
+  mode: "mood" | "zodiac" | "test" | "watched";
+  text?: string;
+  said?: string;
+  zodiac?: string;
+  answers?: Record<string, string>;
+  filters?: Filters;
+  locked?: Filters;
+  exclude_ids?: string[];
+  count?: number;
+  lang?: string;
+  model?: string;
+  web?: boolean;
+  archetype?: string;
+}
+
+export type Base = Pick<RecommendBody, "mode" | "text" | "zodiac" | "answers">;
+
+export interface Chip {
+  id: string;
+  label: string;
+}
+
+export interface ChatBody {
+  action: "start" | "answer" | "refine" | "pick";
+  text: string;
+  chip_id: string;
+  state: Record<string, unknown>;
+  flow: "normal" | "undecided";
+  lang: string;
+  ui_filters: Filters;
+}
+
+export interface ChatResponse {
+  reply: string;
+  chips: Chip[];
+  ready: boolean;
+  state: Record<string, unknown>;
+  taste: string;
+  said: string;
+  filters: Filters;
+  archetype: string;
+  exclude_ids: string[];
+}
+
+export interface Facets {
+  countries: { code: string; name: string; count: number }[];
+  genres: string[];
+  years: { min: number; max: number };
+}
+
+export interface Health {
+  model: string | null;
+  titles: number;
+  has_certs: boolean;
+  web_reason: string; // ok | no_key | offline
+}
+
+export interface AiCheck {
+  checks: { status: "ok" | "bad" | "info"; text: string }[];
+  model: string | null;
+}

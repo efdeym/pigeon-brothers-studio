@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+node_modules/
+dist/
+backend/studio.db
+backend/chroma_db/
+backend/data/*.csv
+frontend/public/posters/
+keys.bat

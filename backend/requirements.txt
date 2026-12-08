@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+ollama>=0.4
+chromadb
+pandas
+numpy
+requests
+ddgs
