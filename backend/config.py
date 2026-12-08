@@ -4,6 +4,10 @@ import os
 from pathlib import Path
 
 BASE = Path(__file__).parent
+
+from dotenv import load_dotenv
+load_dotenv(BASE / ".env")
+
 DATA_DIR = BASE / "data"
 CHROMA_DIR = str(BASE / "chroma_db")
 COLLECTION = "titles"
