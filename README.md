@@ -1,14 +1,15 @@
 # Pigeon Brothers Studio 🕊️🎬
 
-A film recommendation app that runs **on your own computer**. Chat with the Chief Projectionist (English or Turkish), take a vibe test, pick your zodiac sign, or let it learn from the films you've watched.
-No account, no cloud AI. The AI model runs locally through [Ollama](https://ollama.com).
+A film recommendation app that runs **on your own computer**. Chat with the Chief Projectionist (English or Turkish), take a vibe test, pick your zodiac sign, or let it learn from the films you have watched.
+The AI model runs locally through [Ollama](https://ollama.com). No paid AI service is needed.
 
 **How it works, in plain words**
 
 1. A local database of ~3000 films is turned into numbers ("embeddings") that capture what each film is about.
-2. You describe what you want. The app finds the films whose "meaning" is closest, **then applies your filters exactly** (years, country, age rating, actor…).
-3. Optionally it also asks TMDB (a film website) for extra candidates, so films missing from the local database can still appear.
-4. A local AI model picks the best matches and explains why each fits you. It can only choose films that really exist in the candidate list.
+2. The Chief Projectionist asks a few fixed questions (mood, age rating, genre, actor/director, era, country) or understands what you type.
+3. The app finds the films closest to your taste, then applies your filters **exactly** (years, country, age rating, actor…).
+4. Optionally it also asks TMDB (a film website) for extra candidates, so films missing from the local database can still appear.
+5. A local AI model picks the best matches and writes why each one fits you. It can only choose films that really exist in the candidate list.
 
 ```
 Browser (React) → FastAPI backend → local film index (+ optional TMDB) → Ollama AI → cards
@@ -23,181 +24,252 @@ Browser (React) → FastAPI backend → local film index (+ optional TMDB) → O
 | Operating system | Windows 10/11 (macOS and Linux also work) | Windows 11 |
 | RAM | 8 GB (use the 3B model) | 16 GB (use the 7B model) |
 | Free disk space | 10 GB | 15 GB |
-| Internet | Only for the one-time setup downloads | Optional afterwards |
+| Internet | Only for the one-time downloads | Optional afterwards |
 
-You also need two free accounts (both optional but recommended):
+---
 
-- **TMDB** (posters, Turkish films, internet search): https://www.themoviedb.org → Settings → API → request an API key.
-- **OMDb** (IMDb ratings, optional): https://www.omdbapi.com/apikey.aspx
+## 2. First-time setup (do this once)
 
-## 2. Install the tools (one time)
+Open **Command Prompt**: press the Windows key, type `cmd`, press Enter. Use it for every command below.
 
-Open **Command Prompt** (press the Windows key, type `cmd`, press Enter) for the commands below.
+### Step 1: Install the programs
 
-1. **Python 3.10 or newer** — https://www.python.org/downloads/ . On the first installer screen tick **"Add python.exe to PATH"**. Check with `python --version`.
-2. **Node.js (LTS)** — https://nodejs.org . Check with `node --version`.
-3. **Ollama** — https://ollama.com/download . Check with `ollama --version`.
-4. **Git** (optional, only to download the project) — https://git-scm.com .
+| Program | Download | Check it worked |
+|---------|----------|-----------------|
+| Python 3.10 or newer | https://www.python.org/downloads/ (on the first installer screen tick **"Add python.exe to PATH"**) | `python --version` |
+| Node.js (LTS) | https://nodejs.org | `node --version` |
+| Ollama | https://ollama.com/download | `ollama --version` |
+| Git (optional) | https://git-scm.com | `git --version` |
 
-## 3. Download the AI models (one time)
+### Step 2: Download the AI models
 
 ```
 ollama pull nomic-embed-text
 ollama pull qwen2.5:7b
 ```
 
-`nomic-embed-text` (small) turns text into numbers. `qwen2.5:7b` (~5 GB) writes the explanations.
-Low on RAM? Use `ollama pull qwen2.5:3b` instead. The app picks whichever is installed, and you can switch inside the app (click the "AI" button).
+`nomic-embed-text` (small) turns text into numbers. `qwen2.5:7b` (about 5 GB) writes the explanations.
+Low on RAM? Use `ollama pull qwen2.5:3b` instead. The app uses whichever is installed, and you can switch inside the app.
 
-## 4. Get the project
+### Step 3: Get the project and the Python environment
 
 ```
 git clone <YOUR_REPOSITORY_URL> pigeon-brothers-studio
 cd pigeon-brothers-studio
-```
-No Git? On the GitHub page click **Code → Download ZIP**, unzip it, and open Command Prompt inside that folder.
-
-## 5. Set up Python
-
-```
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r backend\requirements.txt
 ```
-Your prompt should now start with `(.venv)`. Run `.venv\Scripts\activate` again in every new terminal.
 
-## 6. Get the film data
+No Git? On the GitHub page click **Code → Download ZIP**, unzip it, and open Command Prompt inside that folder.
+After `activate` your prompt starts with `(.venv)`. This keeps the project's Python packages separate from the rest of your computer. **Run `.venv\Scripts\activate` again in every new Command Prompt window** before using Python commands.
 
-1. On Kaggle, search **"TMDB 5000 Movie Dataset"** and download it. You need two files: `tmdb_5000_movies.csv` and `tmdb_5000_credits.csv`.
-2. Put both in `backend/data/`.
+### Step 4: Download the film data
 
-**Optional but recommended: Turkish films** (the default database is mostly Hollywood):
+1. On Kaggle, search **"TMDB 5000 Movie Dataset"** and download it (a free Kaggle account may be needed).
+2. Put these two files in the folder `backend\data\`:
+   - `tmdb_5000_movies.csv`
+   - `tmdb_5000_credits.csv`
+
+### Step 5: Get a TMDB API key and paste it (recommended)
+
+An API key is a personal password that lets the app talk to TMDB. **It is free.** With it you get: film posters, Turkish and other countries' films, newer films, internet search, actor/director suggestions. Without it the app still works, but only with the local database and placeholder posters.
+
+**A. Get the key**
+
+1. Create a free account at https://www.themoviedb.org and confirm your e-mail.
+2. Open your profile **Settings → API** and request an API key (choose the personal / educational option and fill in the short form).
+3. Copy the **API Key** (a string of about 32 letters and numbers). TMDB sometimes changes its menus; search "TMDB API key" if you cannot find the page.
+
+**B. Paste it into the app (once)**
+
+```
+copy backend\.env.example backend\.env
+notepad backend\.env
+```
+
+Notepad opens. Paste the key right after `TMDB_API_KEY=` like this (no spaces, no quotes):
+
+```
+TMDB_API_KEY=0123456789abcdef0123456789abcdef(this is a example)
+OMDB_API_KEY=
+```
+
+Save and close. That is all: the app reads this file by itself every time it starts.
+`.env` is private and is **never uploaded to Git**. Do not share it or paste it in public.
+
+*Optional:* for IMDb ratings get a free key at https://www.omdbapi.com/apikey.aspx and paste it after `OMDB_API_KEY=`.
+
+*Instead of a file you can also set the key for one session:* `set TMDB_API_KEY=your_key` in the same window before starting the backend.
+
+### Step 6 (optional): Add Turkish films
+
+The default database is mostly Hollywood. To add Turkish films (needs the TMDB key from Step 5):
+
 ```
 cd backend
-set TMDB_API_KEY=your_tmdb_key
 python fetch_country_csv.py --language tr --country TR --country-name Turkey --pages 40 --out tr_movies.csv
 ```
-Then open `backend/ingest.py` and remove the `#` marks in front of the `tr_movies.csv` block inside `SOURCES`.
-You can do the same for other countries (for example `--language ko --country KR --country-name "South Korea" --out kr_movies.csv`) by copying that block.
 
-## 7. Build the film index (takes a few minutes, once)
+Then open `backend\ingest.py` in Notepad, find the block for `tr_movies.csv` inside `SOURCES`, and delete the `#` characters at the start of its lines. The script prints how many films it could use (only films with an English synopsis).
+Other countries work the same way, for example `--language ko --country KR --country-name "South Korea" --out kr_movies.csv` (copy the block in `ingest.py` and change the file name).
+
+### Step 7: Build the film index (takes a few minutes, once)
+
+Inside the `backend` folder with `(.venv)` active:
 
 ```
-cd backend
 python ingest.py
-set TMDB_API_KEY=your_tmdb_key
 python fetch_extras.py
 ```
-`fetch_extras.py` downloads posters, IMDb ids and **age ratings** (needed for the "Family" filter). Without it, posters are placeholders and the age filter becomes very strict.
 
-## 8. Add images and sounds (optional but nice)
+- `ingest.py` builds the searchable index.
+- `fetch_extras.py` downloads posters, IMDb ids and **age ratings** (needs the TMDB key). Without age ratings the "Family" filter is very strict.
 
-Put these files in `frontend/public/assets/` (names must match exactly; missing files fall back gracefully):
-
-| File | Size / length | Used for |
-|------|---------------|----------|
-| `images/curtain-texture.jpg` | tileable, ~1024 px | Velvet curtains |
-| `images/pigeon-emblem.jpg` | 1024×1024, no text | Studio emblem |
-| `images/projectionist-avatar.jpg` | 512×512 | Chat header mascot |
-| `images/poster-placeholder-1/2/3.jpg` | 600×900 | Fallback posters |
-| `images/favicon.jpg` | 64×64 | Browser tab icon |
-| `audio/curtain-open.mp3` | 2-3 s | Curtains opening |
-| `audio/projector-hum.mp3` | loopable | Background hum |
-| `audio/drumroll.mp3` | ~3 s | Emblem reveal |
-| `audio/popcorn-pop.mp3` | ~3 s, loops | While searching |
-| `audio/pigeon.mp3` | 1-2 s | One coo when results appear |
-| `audio/ticket-tear.mp3` | ~1 s | Ticket reveal |
-
-## 9. Install the front end
+### Step 8: Install the front end
 
 ```
-cd frontend
+cd ..\frontend
 npm install
 ```
 
-## 10. Run it (every time)
+### Step 9: Add images and sounds
 
-**Easiest way:** double-click **`start_all.bat`** in the project folder. It opens the backend and the front end in two windows and then opens http://localhost:5173 in your browser. Make sure the **Ollama app is running** first.
+Put these files in `frontend\public\assets\`. File names must match exactly. Missing files do not break the app; a labelled placeholder is shown instead.
 
-First time only: copy `keys.bat.example` to `keys.bat` and paste your TMDB key into it (and your OMDb key if you have one). Without keys the app still works offline, but internet search, downloading missing posters and IMDb ratings are switched off.
+| File | Size / length | Used for |
+|------|---------------|----------|
+| `images\curtain-texture.jpg` | tileable, ~1024 px | Velvet curtains |
+| `images\pigeon-emblem.jpg` | 1024×1024, no text | Studio emblem |
+| `images\projectionist-avatar.jpg` | 512×512 | Chat header mascot |
+| `images\poster-placeholder-1.jpg` (also 2 and 3) | 600×900 | Fallback posters |
+| `images\favicon.jpg` | 64×64 | Browser tab icon |
+| `audio\curtain-open.mp3` | 2-3 s | Curtains opening |
+| `audio\projector-hum.mp3` | loopable | Background hum |
+| `audio\drumroll.mp3` | ~3 s | Emblem reveal |
+| `audio\popcorn-pop.mp3` | ~3 s, loops | While searching |
+| `audio\pigeon.mp3` | 1-2 s | One coo when results appear |
+| `audio\ticket-tear.mp3` | ~1 s | Ticket reveal |
 
-**Manual way** (two terminals):
+File names are configured in `frontend\src\config\assets.ts`.
 
+---
+
+## 3. Running the app (every time)
+
+1. Make sure the **Ollama app is running** (its icon is near the clock).
+2. Open **two** Command Prompt windows.
+
+**Window 1: backend**
 ```
-:: Terminal 1: backend
-run_backend.bat
-
-:: Terminal 2: front end
-run_frontend.bat
+cd C:\path\to\pigeon-brothers-studio
+.venv\Scripts\activate
+cd backend
+uvicorn main:app --reload --port 8000
 ```
+Leave it open. You should see `Application startup complete.`
 
-Then open http://localhost:5173 and click **Open Curtain**. To stop, close the two windows (or press `Ctrl + C` in each).
+**Window 2: front end**
+```
+cd C:\path\to\pigeon-brothers-studio\frontend
+npm run dev
+```
+Leave it open too.
 
-After running `ingest.py` or `fetch_extras.py` again, **restart the backend** (close its window and start `run_backend.bat` again).
+3. Open **http://localhost:5173** in your browser and click **Open Curtain**.
 
-**Check that everything works:** click the **AI** button at the top of the chat and press **Run system check**. It shows what is working and what is missing (Ollama, models, film index, Turkish films, age ratings, internet search, posters).
+To stop the app, press `Ctrl + C` in each window (or close them).
 
-## Using the app
+> After you change `backend\.env`, or run `ingest.py` or `fetch_extras.py` again, **restart the backend**: press `Ctrl + C` in Window 1 and run the `uvicorn` line again.
 
-- **✨ New chat** starts over. **💬 Chat** asks you a few questions with answer buttons (mood, age limit, genre, director/actor, era, country). Type your own words any time, e.g. "family film, no animation, not too old". Skip anything with "No preference", or press **Just pick for me**.
-- **🤷 Can't decide?** asks which film you love and why you love it.
-- **🎲 Vibe Test** (4 questions) and **🔮 Zodiac** give you a viewer archetype and a ticket you can share.
-- **🎯 From my films** recommends films similar to the ones you marked as watched. Manage them in **🍿 My films** (you can also add watched films by name).
-- **Filters (right side)** are exact. Click two years on the film strip for a range. Type a few letters of an actor or director and pick from the suggestions. Filters you set are never loosened silently; if nothing matches, the app says so.
-- **Cards:** "Why it fits you", Google / IMDb / Letterboxd links, **💬 What do people say?** (needs internet), 🍿 Watchlist, 👎 Swap, "I've already seen this".
-- **Top right:** Watchlist, **Sound** (separate volume and mute for background hum and sound effects), House Lights.
-- **AI button** (top of the chat): choose the model and test the connection.
+**Check everything works:** click the **AI** button at the top of the chat and press **Run system check**. Green ✅ lines are fine; the red ❌ line tells you what is missing (for example "No TMDB key found").
 
-If you type in Turkish, the app answers in Turkish; in English, in English.
+---
 
-## Troubleshooting
+## 4. Using the app
+
+- **Left panel:**
+  - ✨ **New chat** starts over.
+  - 💬 **Chat**: the Projectionist asks questions with answer buttons. You can also type in your own words, for example "a family film, no animation, not too old". Skip anything with "No preference", or press **Just pick for me**.
+  - 🤷 **Can't decide?** asks which film you love and why.
+  - 🎲 **Vibe Test** (4 questions) gives you a viewer archetype and a ticket you can save.
+  - 🔮 **Zodiac** recommends by star sign.
+  - 🎯 **From my films** recommends films similar to the ones you marked as watched.
+  - 🍿 **My films** shows your watchlist and watched films.
+- **Right panel (filters):** year range (click two years on the film strip), genre, genre to avoid, theme to avoid, country, age rating, length, minimum rating, actor or director (suggestions appear as you type), number of suggestions, **Search the internet too**, and **Recommend me a film**. Filters set here are strict: they are never loosened silently. If nothing matches, the app tells you why.
+- **Cards:** "Why it fits you", ratings, Google / IMDb / Letterboxd links, **What do people say?** (needs internet), Watchlist, Swap Title, "I've already seen this".
+- **Top right:** Watchlist, **Sound** (separate volume and mute for the background hum and the sound effects), House Lights.
+- After results, type things like "darker", "shorter" or "a Turkish film" to adjust the search.
+- The interface is in English. The Projectionist answers in Turkish when you write Turkish.
+
+---
+
+## 5. Troubleshooting
 
 | Problem | Fix |
 |---------|-----|
-| "Can't reach the backend" | Start Terminal 1 (`uvicorn main:app --port 8000`). |
+| "Can't reach the backend" | Window 1 is not running or has stopped. Start it again (Section 3). If it keeps stopping, read the last red lines in Window 1. |
 | "No chat model found" | `ollama pull qwen2.5:7b` (or `qwen2.5:3b`). |
-| "The film index is empty" | Run `python ingest.py` in `backend`. |
-| Country / Language lists are empty | Open http://127.0.0.1:8000/api/facets. If it is empty or errors, run `python ingest.py` again and restart the backend. |
-| No Turkish films | Do step 6 "Turkish films", then `ingest.py` again. |
-| Posters are placeholders | Run `fetch_extras.py`, or start the backend with `TMDB_API_KEY` so posters download on demand. |
-| "Family" filter returns little | Age ratings are missing. Run `fetch_extras.py`. |
-| "What do people say?" fails | It needs internet and the `ddgs` package (`pip install -U ddgs`). The message shows the real error; the free search sometimes rate-limits. |
-| No sound | Click anywhere first (browser rule) and check **Sound**. |
-| Slow answers | Run `ollama ps`. If it says 100% CPU, use `qwen2.5:3b`. The first answer loads the model. |
-| Turkish explanations are clumsy | Small local models are weaker in Turkish. Try another model from the AI button. |
-| `pip` conflicts with other projects | Use the virtual environment from step 5. |
+| "The film index is empty" | Run `python ingest.py` in `backend`, then restart the backend. |
+| No film found even though "Search the internet too" is on | Click **AI → Run system check**. If TMDB is red, your key is missing or wrong: check `backend\.env`, save it, restart the backend. The chat message also lists your active filters and the exact reason. |
+| No Turkish films | Do Step 6, then run `ingest.py` again, or use the TMDB key with internet search. |
+| Posters are placeholders | Run `python fetch_extras.py`, or just start the backend with a key (posters are downloaded when needed). |
+| "Family" filter returns almost nothing | Age ratings are missing. Run `python fetch_extras.py`. |
+| Modes on the left find nothing | The filters on the right also apply to the tests. Press **Clear all filters**, or use "Clear filters and retry" in the chat. |
+| "What do people say?" fails | It needs internet and the `ddgs` package (`pip install -U ddgs`). The free search sometimes rate-limits. |
+| No sound | Click anywhere on the page first (browser rule), check the **Sound** menu and the file names. |
+| Very slow answers | Run `ollama ps`. If it says `100% CPU`, use `qwen2.5:3b`. The first answer is slower because the model is loading. |
+| Errors like "No module named ..." | You forgot `.venv\Scripts\activate`, or run `pip install -r backend\requirements.txt` again. |
+| Turkish explanations look clumsy | Small local models are weaker in Turkish. Try another model with the **AI** button. |
 
-## Project structure
+---
+
+## 6. Project structure
 
 ```
 pigeon-brothers-studio/
+├── README.md
+├── .gitignore
+├── .venv/                    # Python environment (you create it)
 ├── backend/
-│   ├── main.py             # API endpoints
-│   ├── recommender.py      # search, filters, TMDB, LLM choice
-│   ├── chat.py             # the interview (fixed questions, rule-based understanding)
-│   ├── vibes.py            # zodiac + quiz → search text
-│   ├── ingest.py           # CSV → index
-│   ├── fetch_extras.py     # posters, IMDb ids, age ratings (one time)
-│   ├── fetch_country_csv.py# films from one country (one time)
-│   ├── db.py               # watchlist, watched, swapped
+│   ├── .env                  # YOUR API keys (you create it, never shared)
+│   ├── .env.example          # template for .env
+│   ├── main.py               # API endpoints
+│   ├── recommender.py        # search, filters, TMDB, AI choice
+│   ├── chat.py               # fixed questions + understanding typed answers
+│   ├── vibes.py              # zodiac, quiz answers, viewer archetypes
+│   ├── ingest.py             # CSV → film index
+│   ├── fetch_extras.py       # posters, IMDb ids, age ratings (one time)
+│   ├── fetch_country_csv.py  # films of one country (one time)
+│   ├── db.py                 # watchlist, watched, swapped films
 │   ├── config.py
-│   └── data/               # CSV files (not committed)
+│   ├── requirements.txt
+│   └── data/                 # CSV files (not shared)
 └── frontend/
-    ├── public/assets/      # images + sounds
-    ├── public/posters/     # downloaded posters (not committed)
-    └── src/                # React + TypeScript + Tailwind + Framer Motion
+    ├── public/assets/        # images and sounds
+    ├── public/posters/       # downloaded posters (not shared)
+    └── src/                  # React + TypeScript + Tailwind + Framer Motion
 ```
 
-## Privacy and limits
+### What to share with a new person (and what not to)
 
-- The AI, your chats, watchlist and watched films stay on your computer (`backend/studio.db`).
-- The internet is only used when you enable TMDB/OMDb keys, for posters, extra films, IMDb ratings and "What do people say?".
+- **In Git:** all code, `README.md`, `backend\.env.example`.
+- **Not in Git** (already in `.gitignore`): `backend\.env`, `backend\data\*.csv`, `backend\chroma_db\`, `backend\studio.db`, `frontend\public\posters\`, `.venv\`, `frontend\node_modules\`.
+- **Share separately:** the two CSV files (or the Kaggle link) and the images/sounds. Every person gets **their own** TMDB key; never share keys.
+
+---
+
+## 7. Privacy and limits
+
+- The AI, your chats, watchlist and watched films stay on your computer (`backend\studio.db`).
+- The internet is used only when a TMDB/OMDb key is present, for posters, extra films, IMDb ratings and "What do people say?".
 - Ratings: TMDB (always) and IMDb (with an OMDb key). **Letterboxd has no public API**, so there is only a link.
-- There is **no profanity data**. "Up to PG-13" is the closest filter.
-- The offline database is a snapshot (mostly films up to ~2016). Turn on "Search the internet too" for newer films.
-- A small AI model can still write imperfect explanations. It can only pick films that exist in the candidate list, and the synopsis shown is the original TMDB text.
+- There is **no profanity data**. "Up to PG-13" is the closest filter. "Avoid theme" checks the film's synopsis only, so it can miss a film whose synopsis does not mention the theme.
+- The local database is a snapshot (mostly films up to about 2016). Turn on "Search the internet too" for newer films.
+- Films only, no series.
+- A small local AI model can write imperfect sentences. It can only pick films that exist in the candidate list, the synopsis is TMDB's original text, and if a sentence mixes languages the app shows a simple template sentence instead.
 
-## Credits
+## 8. Credits
 
 [Ollama](https://ollama.com) · [ChromaDB](https://www.trychroma.com) · [FastAPI](https://fastapi.tiangolo.com) · [React](https://react.dev) · [Framer Motion](https://www.framer.com/motion/) · [Tailwind CSS](https://tailwindcss.com) · Qwen2.5 (Alibaba) · nomic-embed-text (Nomic AI).
 Film data and posters: [TMDB](https://www.themoviedb.org). *This product uses the TMDB API but is not endorsed or certified by TMDB.*
