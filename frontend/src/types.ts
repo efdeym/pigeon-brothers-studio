@@ -44,6 +44,7 @@ export interface Filters {
   min_rating?: number;
   genres?: string[];
   exclude_genres?: string[];
+  exclude_themes?: string[];
   country?: string;
   person?: string;
   max_cert?: string;

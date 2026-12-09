@@ -33,6 +33,23 @@ TV_CERTS = {"TV-Y": "G", "TV-Y7": "G", "TV-G": "G", "TV-PG": "PG", "TV-14": "PG-
 RISKY = {"horror", "crime", "thriller", "war"}
 SOFT = ["genres", "min_rating", "max_runtime", "min_year", "max_year"]  # may be loosened
 
+HARD = {"max_cert", "country", "person", "exclude_genres", "exclude_themes"}
+
+_GHOST = r"\b(ghosts?|spirits?|haunt\w*|possess\w*|poltergeist\w*|specters?|spectres?|ruh\w*|hayalet\w*)\b"
+_DEMON = r"\b(demons?|demonic|devil|satan\w*|exorcis\w*|iblis\w*|seytan\w*)\b"
+# anahtar: (kullanıcının yazdığı kelime regex'i [aksansız], film özetinde aranacak regex)
+THEMES = {
+    "cin": (r"\bcin(?:ler\w*|li)?\b", r"\b(jinns?|djinns?|genies?|cin|cinler\w*)\b"),
+    "ruh": (r"\bruh(?!\s*hal)\w*", _GHOST),
+    "hayalet": (r"\bhayalet\w*|\bghosts?\b", _GHOST),
+    "iblis": (r"\b(iblis\w*|seytan\w*|demons?|devil)\b", _DEMON),
+    "zombi": (r"\b(zombi\w*|zombies?)\b", r"\bzombi\w*"),
+    "vampir": (r"\b(vampir\w*|vampires?)\b", r"\bvampir\w*"),
+    "cadi": (r"\b(cadi\w*|witch\w*)\b", r"\b(witch\w*|cadi\w*)"),
+    "dogaustu": (r"\b(dogaustu\w*|paranormal|supernatural)\b",
+                 r"\b(paranormal|supernatural|ghosts?|spirits?|haunt\w*|possess\w*|demons?|exorcis\w*)\b"),
+}
+
 COUNTRY_NAMES = {
     "US": "United States of America", "GB": "United Kingdom", "FR": "France", "DE": "Germany",
     "IT": "Italy", "ES": "Spain", "TR": "Turkey", "JP": "Japan", "KR": "South Korea", "IN": "India",
@@ -189,12 +206,13 @@ def index() -> Index:
         mat /= np.linalg.norm(mat, axis=1, keepdims=True) + 1e-9
         extras = _read_json(EXTRAS_PATH)
         metas = []
-        for tid, m in zip(res["ids"], res["metadatas"]):
+        for tid, m, doc in zip(res["ids"], res["metadatas"], res["documents"]):
             e = extras.get(tid, {})
             metas.append({
                 **m, "id": tid, "imdb_id": e.get("imdb_id", ""), "cert": norm_cert(e.get("cert", "")),
                 "_p": norm_text(f"{m.get('director', '')}|{m.get('cast', '')}"),
                 "_t": norm_text(m.get("title", "")),
+                "_o": norm_text(doc or ""),
             })
         _has_certs = any(m["cert"] for m in metas)
         ids = list(res["ids"])
@@ -480,6 +498,11 @@ def passes(m: dict, f: dict) -> bool:
         return False
     if f.get("exclude_genres") and genres & {g.lower() for g in f["exclude_genres"]}:
         return False
+    themes = f.get("exclude_themes")
+    if themes:
+        txt = m.get("_o") or norm_text(m.get("overview", ""))
+        if any(re.search(THEMES[t][1], txt) for t in themes if t in THEMES):
+            return False
     if web:  # country, person and age rating were already applied by TMDB
         return True
     if f.get("country") and f["country"] not in split(m.get("countries")):

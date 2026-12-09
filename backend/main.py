@@ -34,6 +34,7 @@ class Filters(BaseModel):
     min_rating: float | None = None
     genres: list[str] = []
     exclude_genres: list[str] = []
+    exclude_themes: list[str] = []
     country: str | None = None
     language: str | None = None
     person: str | None = None
