@@ -1,0 +1,212 @@
+import sys
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BACKEND_DIR))
+
+
+def load_recommender():
+    chromadb = types.ModuleType("chromadb")
+    chromadb.PersistentClient = lambda **kwargs: object()
+    ollama = types.ModuleType("ollama")
+    config = types.ModuleType("config")
+    config.CHAT_MODELS = ()
+    config.CHROMA_DIR = "unused-test-index"
+    config.COLLECTION = "titles"
+    config.EMBED_MODEL = "unused-test-model"
+    config.EXTRAS_PATH = BACKEND_DIR / "unused-extras.json"
+    config.IMDB_CACHE_PATH = BACKEND_DIR / "unused-imdb.json"
+    config.KEEP_ALIVE = ""
+    config.OMDB_API_KEY = ""
+    config.POSTER_DIR = BACKEND_DIR / "unused-posters"
+    config.TMDB_API_KEY = ""
+
+    stubs = {"chromadb": chromadb, "ollama": ollama, "config": config}
+    with patch.dict(sys.modules, stubs):
+        sys.modules.pop("recommender", None)
+        import recommender
+
+    return recommender
+
+
+rec = load_recommender()
+
+
+def movie(**overrides):
+    result = {
+        "id": "movie-1",
+        "type": "movie",
+        "year": 2020,
+        "runtime": 100,
+        "rating": 7.5,
+        "genres": "Comedy|Drama",
+        "countries": "US|GB",
+        "director": "Jane Doe",
+        "cast": "Alex Actor",
+        "_p": rec.norm_text("Jane Doe|Alex Actor"),
+        "cert": "PG-13",
+    }
+    result.update(overrides)
+    return result
+
+
+class PassesFilterTests(unittest.TestCase):
+    def setUp(self):
+        self.original_has_certs = rec._has_certs
+        rec._has_certs = True
+
+    def tearDown(self):
+        rec._has_certs = self.original_has_certs
+
+    def check_passes(self, expected, metadata, filters, has_certs=None):
+        if has_certs is not None:
+            rec._has_certs = has_certs
+        try:
+            actual = rec.passes(metadata, filters)
+        except (TypeError, ValueError) as err:
+            self.fail(f"passes raised {type(err).__name__}: {err}")
+        self.assertEqual(expected, actual)
+
+    def test_genre_match_passes_case_insensitively(self):
+        self.check_passes(True, movie(), {"genres": ["comedy"]})
+
+    def test_genre_mismatch_fails(self):
+        self.check_passes(False, movie(), {"genres": ["Horror"]})
+
+    def test_missing_genre_fails_inclusion_filter(self):
+        self.check_passes(False, movie(genres=None), {"genres": ["Comedy"]})
+
+    def test_matching_excluded_genre_fails(self):
+        self.check_passes(False, movie(), {"exclude_genres": ["Comedy"]})
+
+    def test_nonmatching_excluded_genre_passes(self):
+        self.check_passes(True, movie(), {"exclude_genres": ["Horror"]})
+
+    def test_year_inside_bounds_passes(self):
+        self.check_passes(True, movie(year=2015), {"min_year": 2010, "max_year": 2020})
+
+    def test_year_before_minimum_fails(self):
+        self.check_passes(False, movie(year=2009), {"min_year": 2010})
+
+    def test_year_after_maximum_fails(self):
+        self.check_passes(False, movie(year=2021), {"max_year": 2020})
+
+    def test_missing_year_fails_minimum_year_filter(self):
+        self.check_passes(False, movie(year=None), {"min_year": 2010})
+
+    def test_missing_year_fails_maximum_year_filter(self):
+        self.check_passes(False, movie(year=None), {"max_year": 2020})
+
+    def test_invalid_years_fail_when_year_filter_is_active(self):
+        for year in ("unknown", "", float("nan"), float("inf"), 2020.5, 0):
+            with self.subTest(year=year):
+                self.check_passes(False, movie(year=year), {"min_year": 2010})
+                self.check_passes(False, movie(year=year), {"max_year": 2030})
+
+    def test_year_bounds_are_inclusive_when_both_are_set(self):
+        filters = {"min_year": 2010, "max_year": 2020}
+        self.check_passes(True, movie(year=2010), filters)
+        self.check_passes(True, movie(year=2020), filters)
+
+    def test_runtime_at_limit_passes(self):
+        self.check_passes(True, movie(runtime=90), {"max_runtime": 90})
+
+    def test_runtime_over_limit_fails(self):
+        self.check_passes(False, movie(runtime=91), {"max_runtime": 90})
+
+    def test_missing_runtime_fails_runtime_filter(self):
+        for runtime in (None, 0, "unknown", "", float("nan"), float("inf"), -1):
+            with self.subTest(runtime=runtime):
+                self.check_passes(False, movie(runtime=runtime), {"max_runtime": 90})
+
+    def test_unknown_web_runtime_fails_runtime_filter(self):
+        self.check_passes(
+            False,
+            movie(runtime=0, source="web"),
+            {"max_runtime": 90},
+        )
+
+    def test_matching_country_passes(self):
+        self.check_passes(True, movie(), {"country": "US"})
+
+    def test_missing_country_fails(self):
+        self.check_passes(False, movie(countries=None), {"country": "US"})
+
+    def test_actor_match_passes(self):
+        self.check_passes(True, movie(), {"person": "Alex Actor"})
+
+    def test_actor_mismatch_fails(self):
+        self.check_passes(False, movie(), {"person": "Other Actor"})
+
+    def test_director_match_passes(self):
+        self.check_passes(True, movie(), {"person": "Jane Doe"})
+
+    def test_director_mismatch_fails(self):
+        self.check_passes(False, movie(), {"person": "Other Director"})
+
+    def test_age_15_allows_pg13(self):
+        self.check_passes(True, movie(cert="PG-13"), {"max_cert": "PG-13"})
+
+    def test_age_15_rejects_r(self):
+        self.check_passes(False, movie(cert="R"), {"max_cert": "PG-13"})
+
+    def test_age_15_allows_g(self):
+        self.check_passes(True, movie(cert="G"), {"max_cert": "PG-13"})
+
+    def test_age_15_allows_pg(self):
+        self.check_passes(True, movie(cert="PG"), {"max_cert": "PG-13"})
+
+    def test_missing_cert_is_rejected_when_index_has_certifications(self):
+        self.check_passes(False, movie(cert=""), {"max_cert": "PG-13"}, has_certs=True)
+
+    def test_risky_genre_missing_cert_is_rejected_without_index_certifications(self):
+        self.check_passes(
+            False,
+            movie(cert="", genres="Thriller"),
+            {"max_cert": "PG-13"},
+            has_certs=False,
+        )
+
+    def test_missing_cert_is_rejected_when_has_certs_is_false(self):
+        self.check_passes(
+            False,
+            movie(cert="", genres="Comedy"),
+            {"max_cert": "PG-13"},
+            has_certs=False,
+        )
+
+    def test_r_limit_allows_r(self):
+        self.check_passes(True, movie(cert="R"), {"max_cert": "R"})
+
+    def test_r_limit_allows_lower_certifications(self):
+        for cert in ("G", "PG", "PG-13"):
+            with self.subTest(cert=cert):
+                self.check_passes(True, movie(cert=cert), {"max_cert": "R"})
+
+    def test_r_limit_rejects_nc17(self):
+        self.check_passes(False, movie(cert="NC-17"), {"max_cert": "R"})
+
+    def test_rating_at_minimum_passes(self):
+        self.check_passes(True, movie(rating=7.0), {"min_rating": 7.0})
+
+    def test_rating_above_minimum_passes(self):
+        self.check_passes(True, movie(rating=7.1), {"min_rating": 7.0})
+
+    def test_rating_below_minimum_fails(self):
+        self.check_passes(False, movie(rating=6.9), {"min_rating": 7.0})
+
+    def test_missing_or_invalid_rating_fails_minimum_rating_filter(self):
+        for rating in (None, "unrated", "", float("nan"), float("inf"), -1, 10.1):
+            with self.subTest(rating=rating):
+                self.check_passes(False, movie(rating=rating), {"min_rating": 7.0})
+
+    def test_zero_rating_is_a_valid_numeric_rating_at_a_zero_minimum(self):
+        self.check_passes(True, movie(rating=0), {"min_rating": 0})
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

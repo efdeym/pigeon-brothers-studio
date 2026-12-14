@@ -119,6 +119,12 @@ GENRE_WORDS = {
     "documentary": "Documentary", "belgesel": "Documentary", "war": "War", "savas": "War",
     "mystery": "Mystery", "gizem": "Mystery", "western": "Western", "musical": "Music", "muzikal": "Music",
 }
+# Explicit Turkish noun endings, normalized without accents. These stay
+# anchored to the entire token, so a stem inside an unrelated word is ignored.
+TURKISH_GENRE_SUFFIXES = {
+    "komedi": ("si", "leri", "ler", "sini", "sinde", "sinden", "sine", "nin", "ni", "ye", "de", "den"),
+    "korku": ("su", "sunu", "sunda", "sundan", "suna", "lari", "lar", "larin", "larini", "larinda", "larindan", "ya", "da", "dan", "nun", "nu"),
+}
 MOODS = {
     "laugh": r"\b(guldur\w*|komik|komedi|gulmek|funny|laugh\w*|hilarious|eglenceli)\b",
     "cry": r"\b(agla\w*|duygusal|cry\w*|moving|touching|huzun\w*|sad|emotional|dokunakli)\b",
@@ -131,8 +137,10 @@ MOODS = {
 MOOD_TASTE = {k: next(c[3] for c in CHIPS["mood"] if c[0] == k) for k in MOODS}
 
 NUM_WORDS = {
-    "on": 10, "onbir": 11, "oniki": 12, "onuc": 13, "ondort": 14, "onbes": 15, "onalti": 16,
-    "onyedi": 17, "onsekiz": 18, "ondokuz": 19, "yirmi": 20, "twelve": 12, "thirteen": 13,
+    "bir": 1, "iki": 2, "uc": 3, "dort": 4, "bes": 5, "alti": 6, "yedi": 7,
+    "sekiz": 8, "dokuz": 9, "on": 10, "onbir": 11, "oniki": 12, "onuc": 13,
+    "ondort": 14, "onbes": 15, "onalti": 16, "onyedi": 17, "onsekiz": 18,
+    "ondokuz": 19, "yirmi": 20, "ten": 10, "twelve": 12, "thirteen": 13,
     "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
 }
 HINT = {"age": ("You can type your age, like 15, or pick an option.",
@@ -140,23 +148,92 @@ HINT = {"age": ("You can type your age, like 15, or pick an option.",
 
 
 def _age_from(n: str):
-    m = re.search(r"\b(\d{1,2})\b", n)
-    if m:
-        return int(m.group(1))
-    for tok in re.findall(r"[a-z]+", n):
-        for w in sorted(NUM_WORDS, key=len, reverse=True):
-            if tok == w or (len(w) > 3 and tok.startswith(w)):
-                return NUM_WORDS[w]
+    n = norm_text(n)
+    for m in re.finditer(r"\b(\d{1,3})\b", n):
+        age = int(m.group(1))
+        if 0 <= age <= 120:
+            return age
+    n = re.sub(r"(?<=\w)['’](?=\w)", "", n)
+
+    def number_words(tokens: list[str]):
+        if len(tokens) == 1 and tokens[0] in NUM_WORDS:
+            return NUM_WORDS[tokens[0]]
+        if len(tokens) == 2 and tokens[0] in ("on", "yirmi") and tokens[1] in NUM_WORDS:
+            unit = NUM_WORDS[tokens[1]]
+            if 1 <= unit <= 9:
+                return NUM_WORDS[tokens[0]] + unit
+        return None
+
+    context = re.search(r"\b(?:yas\w*|years?\s+old|yo)\b", n)
+    if context:
+        return number_words(re.findall(r"[a-z]+", n[:context.start()]))
+    tokens = re.findall(r"[a-z]+", n)
+    direct = number_words(tokens)
+    if direct is not None:
+        return direct
+    if re.fullmatch(r"(?:i\s+am|im|i\s+m)\s+[a-z]+", n):
+        return number_words(tokens[-1:])
     return None
 
 
+def _age_mentioned(n: str):
+    """Extract ages from explicit age phrases or an unambiguous standalone value."""
+    n = norm_text(n).strip()
+    age_context = re.search(r"\b(?:yas\w*|years?\s+old|yo)\b", n)
+    if age_context:
+        return _age_from(n[:age_context.start()])
+
+    # A plus sign is a common age-rating shorthand and is safe outside the age slot.
+    plus = re.search(r"(?<!\w)(\d{1,2})\s*\+", n)
+    if plus:
+        age = int(plus.group(1))
+        return age if age <= 120 else None
+
+    # A bare number/number word can be an initial message, but bare Turkish "on"
+    # is ambiguous with English "on" and is only interpreted inside the age slot.
+    if re.fullmatch(r"\d{1,2}", n):
+        age = int(n)
+        return age if age <= 120 else None
+    if n in NUM_WORDS and n != "on":
+        return NUM_WORDS[n]
+    if re.fullmatch(r"(?:on|yirmi)\s+(?:bir|iki|uc|dort|bes|alti|yedi|sekiz|dokuz)", n):
+        return _age_from(n)
+    return None
+
+
+RATING_PATTERNS = (
+    r"\b(?:en\s+az|min(?:imum)?|at\s+least)\s+(?:(?:imdb|tmdb)\s+)?(?:puan\w*|ratings?|scores?)\s*(?:of\s*)?(?P<value>[+-]?\d+(?:[.,]\d+)?)\b",
+    r"\b(?:en\s+az|min(?:imum)?|at\s+least)\s+(?P<value>[+-]?\d+(?:[.,]\d+)?)\s*(?:puan\w*|ratings?|scores?)\b",
+    r"\b(?:(?:imdb|tmdb)\s+)?(?:puan\w*|ratings?|scores?)\s*(?:(?:en\s+az|at\s+least)\s*)?(?P<value>[+-]?\d+(?:[.,]\d+)?)\b",
+    r"(?<!\w)(?P<value>[+-]?\d+(?:[.,]\d+)?)\s*\+\s*(?:(?:imdb|tmdb)\s*)?(?:puan\w*|ratings?|scores?)\b",
+    r"(?<!\w)(?P<value>[+-]?\d+(?:[.,]\d+)?)\s*(?:(?:ve|and)\s+)?(?:uzeri|ustunde|above|over)\s*(?:(?:imdb|tmdb)\s*)?(?:puan\w*|ratings?|scores?)\b",
+)
+
+
+def _minimum_rating(n: str) -> tuple[float | None, bool]:
+    """Return (rating, was_rating_phrase); reject values outside the 0-10 scale."""
+    for pattern in RATING_PATTERNS:
+        match = re.search(pattern, n)
+        if not match:
+            continue
+        try:
+            value = float(match.group("value").replace(",", "."))
+        except ValueError:
+            return None, True
+        if not 0 <= value <= 10:
+            return None, True
+        return value, True
+    return None, False
+
+
 COUNTRY_WORDS = {
-    "turkiye": "TR", "turk": "TR", "turkey": "TR", "turkish": "TR", "amerika": "US", "abd": "US", "usa": "US",
+    "turkiye": "TR", "turk": "TR", "turkey": "TR", "turkish": "TR", "amerika": "US", "amerikan": "US", "abd": "US", "usa": "US",
     "hollywood": "US", "fransa": "FR", "france": "FR", "fransiz": "FR", "kore": "KR", "korea": "KR",
-    "korean": "KR", "japonya": "JP", "japan": "JP", "japanese": "JP", "ingiltere": "GB", "england": "GB",
-    "uk": "GB", "british": "GB", "almanya": "DE", "germany": "DE", "german": "DE", "italya": "IT",
+    "korean": "KR", "japon": "JP", "japonya": "JP", "japan": "JP", "japanese": "JP", "ingiltere": "GB", "england": "GB",
+    "uk": "GB", "british": "GB", "izlanda": "IS", "iceland": "IS",
+    "almanya": "DE", "germany": "DE", "german": "DE", "italya": "IT",
     "italy": "IT", "italian": "IT", "ispanya": "ES", "spain": "ES", "spanish": "ES", "hindistan": "IN",
-    "india": "IN", "bollywood": "IN", "cinli": "CN", "china": "CN", "chinese": "CN",
+    "india": "IN", "bollywood": "IN", "china": "CN", "chinese": "CN",
 }
 
 
@@ -170,7 +247,9 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
     for word, genre in GENRE_WORDS.items():
         if genre not in genre_names:
             continue
-        for m in re.finditer(rf"\b{re.escape(word)}\b", n):
+        suffixes = TURKISH_GENRE_SUFFIXES.get(word, ())
+        suffix_pattern = f"(?:{'|'.join(re.escape(suffix) for suffix in suffixes)})?" if suffixes else ""
+        for m in re.finditer(rf"\b{re.escape(word)}{suffix_pattern}\b", n):
             i = len(re.findall(r"[\w+'-]+", n[: m.start()]))
             window = tokens[max(0, i - 2): i + len(word.split()) + 3]
             (exc if NEG & set(window) else inc).add(genre)
@@ -199,7 +278,12 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
     moods = [k for k, rx in MOODS.items() if re.search(rx, n)]
 
     caps = []
+    age = _age_mentioned(n)
     adult = bool(re.search(r"(18\s*\+|\+\s*18|\byetiskin|\badults?\b)", n))
+    if age is not None and age < 17:
+        caps.append("PG-13" if age >= 12 else "PG")
+    if age is not None or adult:
+        hits.add("age")
     if re.search(r"(13\s*\+|\+\s*13|pg-?13|\bteens?\b|\bgenc)", n):
         caps.append("PG-13")
     if re.search(r"\b(aile\w*|family|cocuk\w*|kids?|children)\b", n):
@@ -220,7 +304,13 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
             f["min_year"], f["max_year"] = years[0], years[-1]
         elif len(years) == 1:
             y = years[0]
-            if re.search(r"\b(sonra|after|since|from|beri)\b", n):
+            inclusive_after = bool(re.search(
+                r"\b(?:ve\s+sonrasi|and\s+(?:later|after)|itibaren|since|from|beri|onward|onwards)\b", n
+            ))
+            exclusive_after = bool(re.search(r"\b(?:sonra|sonrasi|after)\b", n)) and not inclusive_after
+            if exclusive_after:
+                f["min_year"] = y + 1
+            elif inclusive_after:
                 f["min_year"] = y
             elif re.search(r"\b(once|before|until|kadar)\b", n):
                 f["max_year"] = y
@@ -244,18 +334,44 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
         elif re.search(r"\b(kisa|short)\b", n):
             f["max_runtime"] = 100
 
+    min_rating, rating_phrase = _minimum_rating(n)
+    invalid = []
+    unsupported = []
+    rating_source = None
+    if rating_phrase:
+        if re.search(r"\bimdb\b", n):
+            rating_source = "imdb"
+            unsupported.append("imdb_rating")
+            hits.add("extra")
+        elif min_rating is None:
+            invalid.append("min_rating")
+        else:
+            rating_source = "tmdb"
+            f["min_rating"] = min_rating
+
     words = set(tokens)
+    if re.search(r"(?<!\w)çin(?!\w)", text.casefold()):
+        f["country"] = "CN"
+    if "fransizca" in words:
+        country_context = bool(re.search(
+            r"\bfransizca\s+(?:yapim\w*|ulke\w*|country)\b|\b(?:ulke|country)\s*[:=]\s*fransizca\b",
+            n,
+        ))
+        language_context = bool(re.search(r"\b(?:dil\w*|konus\w*|language|spoken)\b", n))
+        if country_context and not language_context:
+            f.setdefault("country", "FR")
     for w, code in COUNTRY_WORDS.items():
-        if w in words:
+        if w in words and "country" not in f:
             f["country"] = code
             break
 
     key_slot = {"max_cert": "age", "genres": "genre", "exclude_genres": "genre", "min_year": "era",
-                "max_year": "era", "country": "country"}
+                "max_year": "era", "country": "country", "min_rating": "extra"}
     hits |= {key_slot[k] for k in f if k in key_slot}
     if moods:
         hits.add("mood")
-    return {"filters": f, "moods": moods, "hits": hits, "clear": clear}
+    return {"filters": f, "moods": moods, "hits": hits, "clear": clear, "invalid": invalid,
+            "unsupported": unsupported, "rating_source": rating_source}
 
 
 def merge(base: dict, new: dict) -> dict:
@@ -275,7 +391,7 @@ def _g(names: list[str], tr: bool) -> str:
     return ", ".join(GENRE_TR.get(x, x) if tr else x for x in names)
 
 
-def describe(new: dict, old: dict, tr: bool) -> str:
+def describe(new: dict, old: dict, tr: bool, unsupported=None, rating_source=None) -> str:
     parts = []
 
     def ch(k):
@@ -300,6 +416,16 @@ def describe(new: dict, old: dict, tr: bool) -> str:
             parts.append(f"{b} öncesi" if tr else f"until {b}")
     if ch("max_runtime"):
         parts.append(f"en fazla {new['max_runtime']} dk" if tr else f"up to {new['max_runtime']} min")
+    if ch("min_rating") and rating_source != "tmdb":
+        parts.append(f"minimum puan {new['min_rating']}" if tr else f"minimum rating {new['min_rating']}")
+    if rating_source == "tmdb" and new.get("min_rating") is not None:
+        value = new["min_rating"]
+        parts.append(f"TMDB puan\u0131 en az {value}" if tr else f"minimum TMDB rating {value}")
+    if "imdb_rating" in (unsupported or []):
+        parts.append(
+            "IMDb puan\u0131na g\u00f6re filtreleme desteklenmiyor; mevcut minimum puan filtresi TMDB puan\u0131n\u0131 kullan\u0131yor"
+            if tr else "IMDb rating filtering is not supported; the available minimum rating filter uses TMDB ratings"
+        )
     if ch("country"):
         parts.append(("ülke: " if tr else "country: ") + rec.country_name(new["country"], tr))
     if ch("person"):
@@ -310,7 +436,8 @@ def describe(new: dict, old: dict, tr: bool) -> str:
 # ---------- conversation state ----------
 def new_state(flow: str) -> dict:
     return {"flow": flow, "slot": "", "asked": [], "filters": {}, "moods": [], "said": [],
-            "archetype": "", "seen": []}
+            "archetype": "", "seen": [], "skipped": [], "loved_matched": False,
+            "unsupported": [], "rating_source": None}
 
 
 def ui_slots(ui: dict) -> set[str]:
@@ -325,6 +452,8 @@ def ui_slots(ui: dict) -> set[str]:
         s.add("country")
     if ui.get("person"):
         s.add("person")
+    if ui.get("min_rating") or ui.get("max_runtime") or ui.get("exclude_themes"):
+        s.add("extra")
     return s
 
 
@@ -348,16 +477,49 @@ def _match_person(text: str) -> str:
     return text.strip()
 
 
+SKIP_RESPONSES = {
+    "bilmiyorum", "yok", "fark etmez", "sen sec", "aklima gelmiyor", "onemli degil",
+    "i dont know", "dont know", "none", "doesnt matter", "it doesnt matter", "you choose",
+    "no preference",
+}
+
+
+def _is_skip(text: str) -> bool:
+    normalized = norm_text(text).casefold()
+    normalized = re.sub(r"(?<=\w)['’](?=\w)", "", normalized)
+    normalized = re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+    return normalized in SKIP_RESPONSES
+
+
+def _mark_skipped(st: dict, slot: str) -> None:
+    st.setdefault("skipped", [])
+    st.setdefault("loved_matched", False)
+    if slot and slot not in st["asked"]:
+        st["asked"].append(slot)
+    if slot and slot not in st["skipped"]:
+        st["skipped"].append(slot)
+    if slot == "loved":
+        if "why" not in st["asked"]:
+            st["asked"].append("why")
+        if "why" not in st["skipped"]:
+            st["skipped"].append("why")
+
+
 def absorb(st: dict, text: str, chip_id: str, genres: list[str], refine: bool) -> bool:
     """Apply a chip or typed text to the state. Returns True if something was understood."""
     slot = st["slot"]
     found = False
     mood_given = False
-    if text:
-        st["said"].append(re.sub(r"^[^\w]+", "", text))
-    if chip_id == "skip":
-        found = True
-    elif chip_id:
+    st.setdefault("skipped", [])
+    st.setdefault("loved_matched", False)
+    st["unsupported"] = []
+    st["rating_source"] = None
+
+    if chip_id == "skip" or (text and not chip_id and _is_skip(text)):
+        _mark_skipped(st, slot)
+        return True
+
+    if chip_id:
         chip = next((c for c in CHIPS.get(slot, []) + CHIPS["refine"] if c[0] == chip_id), None)
         if chip:
             if chip[3]:
@@ -366,54 +528,67 @@ def absorb(st: dict, text: str, chip_id: str, genres: list[str], refine: bool) -
             if chip_id in MOOD_ARCH and not st["archetype"]:
                 st["archetype"] = MOOD_ARCH[chip_id]
             found = True
+            if text:
+                st["said"].append(re.sub(r"^[^\w]+", "", text))
     elif text:
         n = norm_text(text)
         parsed = parse_text(text, genres)
-        for k in parsed["clear"]:
-            st["filters"].pop(k, None)
-        if parsed["clear"]:
-            found = True
-        constrained = bool(parsed["filters"])
-        if slot == "person" and not refine and len(text) >= 3 and not constrained:
-            st["filters"]["person"] = _match_person(text)
-            found = True
-        elif slot == "age" and not refine:
-            a = _age_from(n)
-            if a is not None:
-                if a < 17:
-                    st["filters"] = merge(st["filters"], {"max_cert": "PG-13" if a >= 12 else "PG"})
-                found = True
-        elif slot == "loved" and not refine:
+        st["unsupported"] = parsed["unsupported"]
+        st["rating_source"] = parsed["rating_source"]
+        if slot == "loved" and not refine:
             hit = next((t for t in rec.titles_search(text, 3)
                         if norm_text(t["title"]) == n or norm_text(t["title"]).startswith(n)), None)
-            if hit:
+            if not hit:
+                return False
+            st["loved_matched"] = True
+            if hit["id"] not in st["seen"]:
                 st["seen"].append(hit["id"])
-                st["moods"].append(f"films like {rec.film_blurb(hit['id'])}")
-            else:
-                st["moods"].append(f"films similar to {text}")
+            taste = f"films like {rec.film_blurb(hit['id'])}"
+            if taste not in st["moods"]:
+                st["moods"].append(taste)
             found = True
-        st["filters"] = merge(st["filters"], parsed["filters"])
-        for mid in parsed["moods"]:
-            _add_mood(st, mid)
-            mood_given = True
-        if parsed["hits"] or constrained:
-            found = True
-        mood_text = text
-        if parsed["filters"].get("exclude_themes"):
-            # "korku istiyorum ama cin olmasın": olumsuz kısmı embedding'e verme
-            mood_text = re.split(r"\b(?:ama|fakat|ancak|but|however)\b", text, maxsplit=1, flags=re.I)[0].strip()
-            if mood_text == text.strip():
-                mood_text = ""
-        descriptive = (not constrained) or bool(parsed["moods"])
-        if (len(mood_text) >= 3 and not parsed["clear"]
-                and (refine or slot in ("mood", "extra", "why") or (not slot and descriptive))):
-            st["moods"].append(mood_text)
-            found = True
-            if not slot:
+        else:
+            for k in parsed["clear"]:
+                st["filters"].pop(k, None)
+            constrained = bool(parsed["filters"] or parsed["clear"] or parsed["invalid"] or parsed["unsupported"])
+            if slot == "person" and not refine and len(text) >= 3 and not constrained:
+                st["filters"]["person"] = _match_person(text)
+                found = True
+            elif slot == "age" and not refine and "min_rating" not in parsed["filters"]:
+                a = _age_from(n)
+                if a is not None:
+                    if a < 17:
+                        st["filters"] = merge(st["filters"], {"max_cert": "PG-13" if a >= 12 else "PG"})
+                    found = True
+            st["filters"] = merge(st["filters"], parsed["filters"])
+            for mid in parsed["moods"]:
+                _add_mood(st, mid)
                 mood_given = True
-        for h in parsed["hits"]:
-            if h not in st["asked"]:
-                st["asked"].append(h)
+            if parsed["hits"] or parsed["filters"] or parsed["clear"] or parsed["unsupported"]:
+                found = True
+            mood_text = text
+            if parsed["filters"].get("exclude_themes"):
+                # Do not embed the negative theme phrase as a positive taste.
+                mood_text = re.split(r"\b(?:ama|fakat|ancak|but|however)\b", text, maxsplit=1, flags=re.I)[0].strip()
+                if mood_text == text.strip():
+                    mood_text = ""
+            descriptive = (not constrained) or bool(parsed["moods"])
+            rating_only = ("min_rating" in parsed["filters"] or "min_rating" in parsed["invalid"]
+                           or "imdb_rating" in parsed["unsupported"])
+            if (len(mood_text) >= 3 and not parsed["clear"] and not parsed["invalid"] and not rating_only
+                    and (refine or slot in ("mood", "extra", "why") or (not slot and descriptive))):
+                if mood_text not in st["moods"]:
+                    st["moods"].append(mood_text)
+                found = True
+                if not slot:
+                    mood_given = True
+            for h in parsed["hits"]:
+                if h not in st["asked"]:
+                    st["asked"].append(h)
+        if found:
+            cleaned = re.sub(r"^[^\w]+", "", text)
+            if cleaned and not parsed["clear"]:
+                st["said"].append(cleaned)
     if found and slot and slot not in st["asked"]:
         st["asked"].append(slot)
     if mood_given and "mood" not in st["asked"]:
@@ -426,7 +601,10 @@ def respond(st: dict, tr: bool, ready: bool, ack: str, ui: dict, chips: list | N
     covered = ui_slots(ui)
     nxt = None
     if not ready and chips is None:
-        nxt = next((s for s in FLOWS[st["flow"]] if s not in st["asked"] and s not in covered), None)
+        slots = FLOWS[st["flow"]]
+        if st["flow"] == "undecided" and not st.get("loved_matched"):
+            slots = [s for s in slots if s != "why"]
+        nxt = next((s for s in slots if s not in st["asked"] and s not in covered), None)
         ready = nxt is None
     prefix = (ack + "\n\n") if ack else ""
     if ready:
@@ -455,7 +633,7 @@ def run(action: str, text: str, chip_id: str, state: dict, lang: str, ui: dict, 
     before = {k: (list(v) if isinstance(v, list) else v) for k, v in st["filters"].items()}
     slot_before = st["slot"]
     found = absorb(st, text, chip_id, genres, refine=(action == "refine")) if (text or chip_id) else True
-    ack = describe(st["filters"], before, tr) if (text and not chip_id) else ""
+    ack = describe(st["filters"], before, tr, st.get("unsupported"), st.get("rating_source")) if (text and not chip_id) else ""
 
     if action == "refine":
         if not found:  # nothing understood: ask instead of searching blindly

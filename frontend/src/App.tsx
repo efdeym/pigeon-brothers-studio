@@ -59,14 +59,14 @@ function describeFilters(f: Filters, tr: boolean): string {
   if (f.person) parts.push(f.person);
   if (f.max_cert) parts.push(`${tr ? "yaş sınırı ≤" : "age ≤"} ${f.max_cert}`);
   if (f.max_runtime) parts.push(`≤ ${f.max_runtime} ${tr ? "dk" : "min"}`);
-  if (f.min_rating) parts.push(`${tr ? "puan" : "rating"} ≥ ${f.min_rating}`);
+  if (f.min_rating) parts.push(`${tr ? "TMDB puanı" : "TMDB rating"} ≥ ${f.min_rating}`);
   if (f.genres?.length) parts.push(f.genres.join("/"));
   if (f.exclude_genres?.length) parts.push(`${tr ? "hariç" : "not"} ${f.exclude_genres.join("/")}`);
   return parts.join(", ");
 }
 
 const DROP_LABEL: Record<string, [string, string]> = {
-  genres: ["genre", "tür"], min_rating: ["minimum rating", "minimum puan"],
+  genres: ["genre", "tür"], min_rating: ["minimum TMDB rating", "minimum TMDB puanı"],
   max_runtime: ["length", "süre"], min_year: ["start year", "başlangıç yılı"], max_year: ["end year", "bitiş yılı"],
 };
 const ALL_SLOTS = ["mood", "age", "genre", "person", "era", "country", "extra"];
@@ -173,10 +173,22 @@ export default function App() {
   /** Turns an error into a chat message that says WHY nothing was found. */
   const explain = (e: unknown, active: Filters): { text: string; chips?: Chip[] } => {
     const d = e instanceof ApiError && e.detail && typeof e.detail === "object"
-      ? (e.detail as { code?: string; web?: string })
+      ? (e.detail as { code?: string; web?: string; relaxed?: boolean; dropped?: string[] })
       : null;
     if (d?.code === "NO_MATCH") {
       const w = d.web ?? "";
+      const dropped = Array.isArray(d.dropped) ? d.dropped : [];
+      const droppedNames = dropped
+        .map((key) => (DROP_LABEL[key] ? tr(DROP_LABEL[key][0], DROP_LABEL[key][1]) : key))
+        .join(", ");
+      const effectiveFilters = { ...active };
+      dropped.forEach((key) => { delete effectiveFilters[key as keyof Filters]; });
+      const relaxedMessage = d.relaxed && droppedNames
+        ? tr(
+          `I loosened ${droppedNames}, but still couldn't find a match.`,
+          `Yeterli sonuç bulamadığım için şu filtreleri gevşettim: ${droppedNames}. Yine de uygun film bulamadım.`,
+        )
+        : "";
       const why =
         w === "off" ? tr("Internet search is switched off (checkbox in the filters).", "İnternet araması kapalı (filtrelerdeki kutu).")
         : w === "no_key" ? tr("Internet search is on, but the backend has no TMDB key. Put your key in keys.bat and start the backend with run_backend.bat.", "İnternet araması açık ama backend'de TMDB anahtarı yok. Anahtarını keys.bat dosyasına yaz ve backend'i run_backend.bat ile başlat.")
@@ -184,11 +196,12 @@ export default function App() {
         : w.startsWith("error") ? tr(`Internet search failed (${w}).`, `İnternet araması başarısız oldu (${w}).`)
         : w === "ok" ? tr("I searched the internet too and found nothing.", "İnternette de aradım, bir şey bulamadım.")
         : "";
-      const fl = describeFilters(active, langRef.current === "Turkish");
+      const fl = describeFilters(effectiveFilters, langRef.current === "Turkish");
       return {
         text: [
           tr("No film matches all your filters.", "Filtrelerinin hepsine uyan film bulamadım."),
           fl && tr(`Active filters: ${fl}.`, `Etkin filtreler: ${fl}.`),
+          relaxedMessage,
           why,
         ].filter(Boolean).join("\n"),
         chips: [

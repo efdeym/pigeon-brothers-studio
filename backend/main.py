@@ -15,7 +15,7 @@ import chat
 import db
 import recommender as rec
 import vibes
-from config import EMBED_MODEL, KEEP_ALIVE, OMDB_API_KEY, TMDB_API_KEY
+from config import EMBED_MODEL, KEEP_ALIVE, OMDB_API_KEY
 
 app = FastAPI(title="Pigeon Brothers Studio")
 app.add_middleware(
@@ -84,8 +84,12 @@ def health():
         n, certs = rec.index_size(), rec.has_certs()
     except Exception:  # noqa: BLE001
         n, certs = 0, False
+    try:
+        web_reason = rec.web_status()
+    except Exception:  # noqa: BLE001
+        web_reason = "offline"
     return {"model": rec.pick_model(), "titles": n, "has_certs": certs,
-            "web_ready": bool(TMDB_API_KEY) and rec.is_online()}
+            "web_ready": web_reason == "ok", "web_reason": web_reason}
 
 
 @app.get("/api/models")
@@ -207,15 +211,32 @@ def recommend(body: RecommendIn):
         vec = rec.embed_query(english)
 
     exclude = set(body.exclude_ids) | db.excluded_ids()
+    excluded_movies_fn = getattr(db, "excluded_movies", None)
+    excluded_movies = excluded_movies_fn() if callable(excluded_movies_fn) else []
     try:
-        cands, dropped, used_web, web_note = rec.gather(
-    vec, filters, locked_keys, exclude, body.count,
-    body.web, k=max(8, body.count * 2)
-)
+        gather_args = (
+            vec, filters, locked_keys, exclude, body.count,
+            body.web,
+        )
+        if excluded_movies:
+            cands, dropped, used_web, web_note = rec.gather(
+                *gather_args,
+                k=max(8, body.count * 2),
+                excluded_movies=excluded_movies,
+            )
+        else:
+            cands, dropped, used_web, web_note = rec.gather(
+                *gather_args, k=max(8, body.count * 2)
+            )
     except Exception as err:  # noqa: BLE001
         raise HTTPException(503, f"Film index not ready: run python ingest.py ({err})") from err
     if not cands:
-        raise HTTPException(404, "NO_MATCH")
+        raise HTTPException(404, {
+            "code": "NO_MATCH",
+            "web": web_note,
+            "relaxed": bool(dropped),
+            "dropped": dropped,
+        })
 
     intro, picks = rec.choose(english, said, cands, model, lang, body.count)
     return {

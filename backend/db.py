@@ -46,6 +46,26 @@ def excluded_ids() -> set[str]:
     return {r[0] for r in rows}
 
 
+def excluded_movies() -> list[dict]:
+    """Return excluded IDs with saved card metadata for cross-ID matching."""
+    marks = ",".join("?" * len(EXCLUDING))
+    rows = _run(
+        f"SELECT title_id, title, payload FROM interactions WHERE action IN ({marks})",
+        EXCLUDING,
+        fetch=True,
+    )
+    excluded = []
+    for title_id, title, payload in rows:
+        try:
+            card = json.loads(payload) if payload else {}
+        except (TypeError, ValueError):
+            card = {}
+        if not isinstance(card, dict):
+            card = {}
+        excluded.append({**card, "id": title_id, "title": title})
+    return excluded
+
+
 def items(action: str) -> list[dict]:
     rows = _run(
         "SELECT title_id, title, payload FROM interactions WHERE action = ? ORDER BY ts DESC",
