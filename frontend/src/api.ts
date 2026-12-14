@@ -1,5 +1,16 @@
 import type {
-  AiCheck, ChatBody, ChatResponse, Facets, Health, RecommendBody, RecommendResponse, Title,
+  AiCheck,
+  ChatBody,
+  ChatResponse,
+  Facets,
+  Health,
+  RecommendBody,
+  RecommendResponse,
+  Title,
+  ChatSummary,
+  ChatSession,
+  ChatSaveBody,
+  ChatRenameBody,
 } from "./types";
 
 export const API = import.meta.env.VITE_API_URL ?? "http://127.0.0.1:8000";
@@ -63,3 +74,46 @@ export const getBuzz = (p: { title: string; year: number; lang: string; model?: 
   if (p.model) params.set("model", p.model);
   return call<{ summary: string; sources: { title: string; href: string }[] }>(`/api/buzz?${params}`);
 };
+// ---- Chat history API ----
+
+export const getChats = () =>
+  call<ChatSummary[]>("/api/chats");
+
+
+export const getChat = (chatId: string) =>
+  call<ChatSession>(`/api/chats/${q(chatId)}`);
+
+
+export const saveChat = (
+  chatId: string,
+  body: ChatSaveBody
+) =>
+  call<ChatSession>(`/api/chats/${q(chatId)}`, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+
+
+export const renameChat = (
+  chatId: string,
+  body: ChatRenameBody
+) =>
+  call<ChatSession>(`/api/chats/${q(chatId)}`, {
+    method: "PATCH",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+
+
+export const deleteChat = (chatId: string) =>
+  call<{ ok: boolean; id: string }>(
+    `/api/chats/${q(chatId)}`,
+    {
+      method: "DELETE",
+    }
+  );

@@ -8,13 +8,16 @@ import SafeImage from "./SafeImage";
 interface Props {
   title: Title;
   saved: boolean;
+  disliked: boolean;
   busy: boolean;
   lang: string;
   model: string;
   onWatch: () => void;
   onSwap: () => void;
   onSeen: () => void;
+  onDislike: () => void;
 }
+
 
 interface Buzz {
   loading?: boolean;
@@ -23,7 +26,18 @@ interface Buzz {
   sources?: { title: string; href: string }[];
 }
 
-export default function PosterCard({ title: t, saved, busy, lang, model, onWatch, onSwap, onSeen }: Props) {
+  export default function PosterCard({
+    title: t,
+    saved,
+    disliked,
+    busy,
+    lang,
+    model,
+    onWatch,
+    onSwap,
+    onSeen,
+    onDislike,
+  }: Props) {
   const [imdb, setImdb] = useState<number | null>(t.imdb_rating);
   const [buzz, setBuzz] = useState<Buzz | null>(null);
 
@@ -122,21 +136,52 @@ export default function PosterCard({ title: t, saved, busy, lang, model, onWatch
         </div>
       )}
 
-      <div className="mt-3 flex gap-2">
+            <div className="mt-3 grid grid-cols-2 gap-2">
         <button
           onClick={onWatch}
           disabled={busy}
-          className={`flex-1 rounded-sm border px-2 py-1.5 font-mono text-xs transition ${
-            saved ? "border-amber bg-amber text-black" : "border-gold/60 text-gold hover:bg-gold/10"
+          className={`rounded-sm border px-2 py-2 font-mono text-sm transition ${
+            saved
+              ? "border-amber bg-amber text-black"
+              : "border-gold/60 text-gold hover:bg-gold/10"
           }`}
         >
           🍿 {saved ? "Saved" : "Watchlist"}
         </button>
-        <button onClick={onSwap} disabled={busy} className="flex-1 rounded-sm border border-gold/60 px-2 py-1.5 font-mono text-xs text-gold transition hover:bg-gold/10">
-          👎 Swap Title
+
+       <button
+  onClick={onSwap}
+  disabled={busy}
+  className="rounded-sm border border-gold/60 px-2 py-2 font-mono text-sm text-gold transition hover:bg-gold/10 disabled:cursor-wait disabled:opacity-60"
+>
+  {busy ? (
+    <span className="flex items-center justify-center gap-2">
+      <span className="h-3 w-3 animate-spin rounded-full border-2 border-gold border-t-transparent" />
+      Processing...
+    </span>
+  ) : (
+    "🔄 Swap Title"
+  )}
+</button>
+        <button
+          onClick={onDislike}
+          disabled={busy || disliked}
+          aria-pressed={disliked}
+          className={`col-span-2 rounded-sm border px-2 py-2 font-mono text-sm transition ${
+            disliked
+              ? "border-red-500 bg-red-500/20 text-red-300"
+              : "border-gold/60 text-gold hover:border-red-400 hover:bg-red-500/10"
+          }`}
+        >
+          👎 {disliked ? "Disliked" : "Dislike"}
         </button>
       </div>
-      <button onClick={onSeen} disabled={busy} className="mt-2 font-mono text-[11px] text-cream/50 underline hover:text-cream">
+
+      <button
+        onClick={onSeen}
+        disabled={busy}
+        className="mt-2 font-mono text-sm text-cream/50 underline hover:text-cream"
+      >
         I've already seen this
       </button>
     </motion.article>

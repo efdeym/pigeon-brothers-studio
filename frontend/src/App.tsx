@@ -2,16 +2,29 @@ import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Send } from "lucide-react";
 import {
-  ApiError, getFacets, getHealth, getModels, getWatchlist, recommend, sendChat, sendFeedback,
+  ApiError,
+  saveChat,
+  getChat,
+  getChats,
+  renameChat,
+  deleteChat,
+  getFacets,
+  getHealth,
+  getModels,
+  getWatchlist,
+  recommend,
+  sendChat,
+  sendFeedback,
 } from "./api";
 import { ASSETS } from "./config/assets";
 import { useCinemaAudio } from "./hooks/useCinemaAudio";
-import type { Base, Chip, Facets, Filters, Health, RecommendResponse, Title } from "./types";
+import type { Base, ChatSummary, Chip, Facets, Filters, Health, RecommendResponse, Title } from "./types";
 import AIPanel from "./components/AIPanel";
 import ControlBar from "./components/ControlBar";
 import Curtains from "./components/Curtains";
 import EmblemReveal from "./components/EmblemReveal";
 import FilterPanel from "./components/FilterPanel";
+import ChatHistory from "./components/ChatHistory";
 import ModePanel from "./components/ModePanel";
 import type { ModeKind } from "./components/ModePanel";
 import MyFilmsModal from "./components/MyFilmsModal";
@@ -85,48 +98,124 @@ function Bubble({ who, children }: { who: "bot" | "user"; children: React.ReactN
     </div>
   );
 }
+const SESSION_KEY = "pigeon-brothers-session-v1";
 
+type SessionData = {
+  version: 1;
+  chatId?: string;
+  items: Item[];
+  filters: Filters;
+  count: number;
+  web: boolean;
+  model: string;
+  lang: Lang;
+  stage: Stage;
+  turns: number;
+  input: string;
+  disliked: string[];
+  shown: string[];
+  id: number;
+  chatState: Record<string, unknown>;
+  flow: "normal" | "undecided";
+  archetype: string;
+  lastTaste: string;
+  lastRun: {
+    base: Base;
+    soft: Filters;
+    said: string;
+    locked: Filters;
+  } | null;
+};
+
+function loadSession(): SessionData | null {
+  try {
+    const raw = sessionStorage.getItem(SESSION_KEY);
+
+    if (!raw) return null;
+
+    const data = JSON.parse(raw) as SessionData;
+
+    if (
+      data.version !== 1 ||
+      !Array.isArray(data.items) ||
+      !Array.isArray(data.shown) ||
+      !Array.isArray(data.disliked) ||
+      !data.filters ||
+      !data.chatState
+    ) {
+      return null;
+    }
+
+    return data;
+  } catch {
+    return null;
+  }
+}
 export default function App() {
   const audio = useCinemaAudio();
   const { setHum } = audio;
-
-  const [curtainOpen, setCurtainOpen] = useState(false);
-  const [curtainDone, setCurtainDone] = useState(false);
+  const [restoredSession] = useState<SessionData | null>(
+  loadSession
+  );
+  const [curtainOpen, setCurtainOpen] = useState(Boolean(restoredSession?.items.length));
+  const [curtainDone, setCurtainDone] = useState(Boolean(restoredSession?.items.length));
   const [dim, setDim] = useState(true);
-  const [items, setItems] = useState<Item[]>([]);
+  const [items, setItems] = useState<Item[]>(restoredSession?.items ?? []);
   const [phase, setPhase] = useState<"popcorn" | "emblem" | null>(null);
   const [thinking, setThinking] = useState(false);
-  const [input, setInput] = useState("");
-  const [filters, setFilters] = useState<Filters>({});
-  const [count, setCount] = useState(3);
-  const [web, setWeb] = useState(true);
+  const [input, setInput] = useState(restoredSession?.input ?? "");
+  const [filters, setFilters] = useState<Filters>(restoredSession?.filters ?? {});
+  const [count, setCount] = useState(restoredSession?.count ?? 3);
+  const [web, setWeb] = useState(restoredSession?.web ?? true);
   const [facets, setFacets] = useState<Facets | null>(null);
   const [facetsNote, setFacetsNote] = useState("");
   const [models, setModels] = useState<string[]>([]);
-  const [model, setModel] = useState("");
+  const [model, setModel] = useState(restoredSession?.model ?? "");
   const [health, setHealth] = useState<Health | null>(null);
   const [saved, setSaved] = useState<Set<string>>(new Set());
+  const [disliked, setDisliked] = useState<Set<string>>(new Set(restoredSession?.disliked ?? []));
   const [busyId, setBusyId] = useState<string | null>(null);
   const [filmsOpen, setFilmsOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
-  const [lang, setLangState] = useState<Lang>("English"); // English until the viewer writes Turkish
-  const [stage, setStageState] = useState<Stage>("idle");
-  const [turns, setTurns] = useState(0);
+  const [lang, setLangState] = useState<Lang>(restoredSession?.lang ?? "English"); // English until the viewer writes Turkish
+  const [stage, setStageState] = useState<Stage>(restoredSession?.stage ?? "idle");
+  const [turns, setTurns] = useState(restoredSession?.turns ?? 0);
   const [backendNote, setBackendNote] = useState("");
+  const [activeChatId, setActiveChatId] = useState(() => restoredSession?.chatId ?? crypto.randomUUID());
+  const [openingChat, setOpeningChat] = useState(false);
+  const [managingChat, setManagingChat] = useState(false);
+  const saveQueue = useRef<Promise<void>>(Promise.resolve());
+  const queuedSnapshots = useRef(new Map<string, string>());
+  const [saveError, setSaveError] = useState("");
+  const [history, setHistory] = useState<ChatSummary[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const refreshHistory = async () => {
+    setHistoryLoading(true);
+    setHistoryError("");
+    try { await saveQueue.current; setHistory(await getChats()); }
+    catch (e) { setHistoryError(errText(e)); }
+    finally { setHistoryLoading(false); }
+  };
+  useEffect(() => { void refreshHistory(); }, []);
 
-  const idRef = useRef(0);
-  const shown = useRef<Set<string>>(new Set());
-  const chatState = useRef<Record<string, unknown>>({});
-  const flowRef = useRef<"normal" | "undecided">("normal");
-  const stageRef = useRef<Stage>("idle");
-  const langRef = useRef<Lang>("English");
-  const archetype = useRef("");
-  const lastTaste = useRef("");
-  const lastRun = useRef<{ base: Base; soft: Filters; said: string; locked: Filters } | null>(null);
+  const idRef = useRef(restoredSession?.id ?? 0);
+  const shown = useRef<Set<string>>(new Set(restoredSession?.shown ?? []));
+  const chatState = useRef<Record<string, unknown>>(restoredSession?.chatState ?? {});
+  const flowRef = useRef<"normal" | "undecided">(restoredSession?.flow ?? "normal");
+  const stageRef = useRef<Stage>(restoredSession?.stage ?? "idle");
+  const langRef = useRef<Lang>(restoredSession?.lang ?? "English");
+  const archetype = useRef(restoredSession?.archetype ?? "");
+  const lastTaste = useRef(restoredSession?.lastTaste ?? "");
+  const lastRun = useRef<{ base: Base; soft: Filters; said: string; locked: Filters } | null>(restoredSession?.lastRun ?? null);
   const boxRef = useRef<HTMLDivElement | null>(null);
   const lastRef = useRef<HTMLDivElement | null>(null);
 
-  const busy = phase !== null || thinking;
+  const busy =
+  phase !== null ||
+  thinking ||
+  openingChat ||
+  managingChat;
   const tr = (en: string, trText: string) => (langRef.current === "Turkish" ? trText : en);
   const setStage = (s: Stage) => {
     stageRef.current = s;
@@ -151,25 +240,54 @@ export default function App() {
     push({ kind: "user", text });
   };
 
-  const setFilter = <K extends keyof Filters>(key: K, value: Filters[K] | undefined) =>
-    setFilters((prev) => {
-      const next = { ...prev };
-      const empty = value === undefined || (value as unknown) === "" || (typeof value === "number" && !value) ||
-        (Array.isArray(value) && value.length === 0);
-      if (empty) delete next[key];
-      else next[key] = value as Filters[K];
-      return next;
-    });
-  const setYears = (a?: number, b?: number) =>
-    setFilters((prev) => {
-      const next = { ...prev };
-      if (a) next.min_year = a;
-      else delete next.min_year;
-      if (b) next.max_year = b;
-      else delete next.max_year;
-      return next;
-    });
+  const syncFilters = (next: Filters) => {
+  setFilters(next);
 
+  chatState.current = {
+    ...chatState.current,
+    filters: { ...next },
+  };
+
+  if (lastRun.current) {
+    lastRun.current = {
+      ...lastRun.current,
+      soft: { ...next },
+      locked: { ...next },
+    };
+  }
+};
+  const setFilter = <K extends keyof Filters>(
+  key: K,
+  value: Filters[K] | undefined
+) => {
+  const next = { ...filters };
+
+  const empty =
+    value === undefined ||
+    (value as unknown) === "" ||
+    (typeof value === "number" && !value) ||
+    (Array.isArray(value) && value.length === 0);
+
+  if (empty) {
+    delete next[key];
+  } else {
+    next[key] = value as Filters[K];
+  }
+
+  syncFilters(next);
+};
+
+const setYears = (a?: number, b?: number) => {
+  const next = { ...filters };
+
+  if (a) next.min_year = a;
+  else delete next.min_year;
+
+  if (b) next.max_year = b;
+  else delete next.max_year;
+
+  syncFilters(next);
+};
   /** Turns an error into a chat message that says WHY nothing was found. */
   const explain = (e: unknown, active: Filters): { text: string; chips?: Chip[] } => {
     const d = e instanceof ApiError && e.detail && typeof e.detail === "object"
@@ -203,6 +321,42 @@ export default function App() {
     }
     return { text: `🎞️ ${tr("The projector jammed", "Projektör takıldı")}: ${msg}` };
   };
+
+  // Save the last settled session; never restore an in-flight request.
+  useEffect(() => {
+    if (busy || busyId !== null) return;
+    const snapshot: SessionData = {
+      version: 1, chatId: activeChatId, items, filters, count, web, model, lang, stage, turns, input,
+      disliked: [...disliked], shown: [...shown.current], id: idRef.current,
+      chatState: chatState.current, flow: flowRef.current,
+      archetype: archetype.current, lastTaste: lastTaste.current,
+      lastRun: lastRun.current,
+    };
+    try {
+      sessionStorage.setItem(SESSION_KEY, JSON.stringify(snapshot));
+    } catch (error) {
+      console.warn("Could not save the current session", error);
+    }
+    if (!items.some(it => it.kind === "user" || it.kind === "bot" || it.kind === "results")) return;
+    const payload = { ...snapshot, input: "" };
+    const serialized = JSON.stringify(payload);
+    if (queuedSnapshots.current.get(activeChatId) === serialized) return;
+    queuedSnapshots.current.set(activeChatId, serialized);
+    const first = items.find(it => it.kind === "user");
+    const title = (first?.kind === "user" ? first.text.trim() : "") || (lang === "Turkish" ? "Yeni sohbet" : "New chat");
+  
+    const chatId = activeChatId;
+    saveQueue.current = saveQueue.current.then(async () => {
+      try {
+        const savedChat = await saveChat(chatId, { title: title.slice(0, 100), payload });
+        setHistory(prev => [savedChat, ...prev.filter(c => c.id !== chatId)]);
+        setSaveError("");
+      } catch (e) {
+        if (queuedSnapshots.current.get(chatId) === serialized) queuedSnapshots.current.delete(chatId);
+        setSaveError(errText(e));
+      }
+    });
+  }, [activeChatId, items, filters, count, web, model, lang, stage, turns, input, disliked, busy, busyId]);
 
   // ---- effects ----
   useEffect(() => {
@@ -245,7 +399,7 @@ export default function App() {
         ...base, said, filters: soft, locked, exclude_ids: [...shown.current], count,
         lang: langRef.current, model: model || undefined, web, archetype: archetype.current,
       });
-      const left = 1200 - (Date.now() - started);
+      const left = 500 - (Date.now() - started);
       if (left > 0) await sleep(left);
     } catch (e) {
       failure = e;
@@ -261,7 +415,7 @@ export default function App() {
 
     setPhase("emblem");
     audio.play("drumroll");
-    await sleep(2400);
+    await sleep(600);
     data.picks.forEach((p) => shown.current.add(p.id));
     lastTaste.current = data.query;
     setStage("refine");
@@ -276,7 +430,45 @@ export default function App() {
       note(tr(`Only ${data.picks.length} film(s) match your filters.`, `Filtrelerine uyan sadece ${data.picks.length} film var.`));
     }
     if (data.used_web) note(tr("I also searched the internet (TMDB) for this.", "Bunun için internette de (TMDB) aradım."));
-    push({ kind: "results", data });
+         push({ kind: "results", data });
+
+      push({
+        kind: "bot",
+        text: tr(
+          "Not quite right? Refine your recommendations.",
+          "Tam istediğin gibi değil mi? Önerilerini kişiselleştir."
+        ),
+        chips: [
+          {
+            id: "r_funny",
+            label: tr("😂 Funnier", "😂 Daha komik")
+          },
+          {
+            id: "r_romance",
+            label: tr("💕 More romantic", "💕 Daha romantik")
+          },
+          {
+            id: "r_cry",
+            label: tr("😢 More emotional", "😢 Daha duygusal")
+          },
+          {
+            id: "r_dark",
+            label: tr("🌑 Darker", "🌑 Daha karanlık")
+          },
+          {
+            id: "r_short",
+            label: tr("⏱ Under 100 min", "⏱ 100 dk altı")
+          },
+          {
+            id: "r_new",
+            label: tr("🎬 More recent", "🎬 Daha yeni")
+          },
+          {
+            id: "r_rating",
+            label: tr("⭐ Rating 7+", "⭐ 7 ve üzeri puan")
+          }
+        ]
+      });
   };
 
   const quickPick = () => {
@@ -285,12 +477,28 @@ export default function App() {
     push({ kind: "user", text: "🎬 Recommend me a film" });
     void run({ mode: "mood", text: lastTaste.current || DEFAULT_TASTE }, {}, "");
   };
-
   const retryClear = async () => {
     const lr = lastRun.current;
-    setFilters({});
     if (!lr || busy) return;
-    await run(lr.base, lr.soft, lr.said, {});
+
+    setFilters({});
+    chatState.current = {
+      ...chatState.current,
+      filters: {},
+      moods: [],
+      said: [],
+    };
+
+    lastTaste.current = DEFAULT_TASTE;
+    archetype.current = "";
+    chatState.current.archetype = "";
+
+    await run(
+      { mode: "mood", text: DEFAULT_TASTE },
+      {},
+      "",
+      {}
+    );
   };
 
   // ---- chat (instant: fixed questions, no LLM) ----
@@ -301,13 +509,45 @@ export default function App() {
         action, text, chip_id: chipId, state: chatState.current, flow: flowRef.current,
         lang: langRef.current, ui_filters: filters,
       });
+      const previousBase = lastRun.current?.base;
+
+      const keepZodiac =
+        (action === "refine" || action === "pick") &&
+        previousBase?.mode === "zodiac";
+
       chatState.current = res.state;
-      archetype.current = res.archetype;
+      syncFilters(res.filters);
+
+      if (keepZodiac) {
+        chatState.current.archetype = archetype.current;
+      } else {
+        archetype.current = res.archetype;
+      }
+
       lastTaste.current = res.taste;
       res.exclude_ids.forEach((id) => shown.current.add(id));
       if (res.reply) push({ kind: "bot", text: res.reply, chips: res.ready ? undefined : res.chips });
       setThinking(false);
-      if (res.ready) await run({ mode: "mood", text: res.taste }, res.filters, res.said);
+      if (res.ready) {
+  if (keepZodiac && previousBase) {
+    await run(
+      {
+        ...previousBase,
+        text: res.taste,
+      },
+      res.filters,
+      res.said,
+      res.filters
+    );
+  } else {
+    await run(
+      { mode: "mood", text: res.taste },
+      res.filters,
+      res.said,
+      res.filters
+    );
+  }
+}
     } catch (e) {
       const x = explain(e, filters);
       note(x.text, x.chips);
@@ -337,6 +577,147 @@ export default function App() {
     sendText(c.label, c);
   };
 
+  const openChat = async (chatId: string) => {
+  if (busy || busyId !== null || openingChat) return;
+  if (chatId === activeChatId) return;
+
+  setOpeningChat(true);
+  setHistoryError("");
+
+  try {
+    await saveQueue.current;
+
+    const session = await getChat(chatId);
+    const data = session.payload as unknown as SessionData;
+
+    if (
+      data.version !== 1 ||
+      !Array.isArray(data.items) ||
+      !Array.isArray(data.shown) ||
+      !Array.isArray(data.disliked) ||
+      !data.filters ||
+      !data.chatState ||
+      !["idle", "interview", "refine"].includes(data.stage)
+    ) {
+      throw new Error("Invalid saved chat");
+    }
+
+    queuedSnapshots.current.set(
+      chatId,
+      JSON.stringify({
+        ...data,
+        chatId,
+        input: "",
+      })
+    );
+
+    idRef.current = data.id;
+    shown.current = new Set(data.shown);
+    chatState.current = data.chatState;
+    flowRef.current = data.flow;
+    langRef.current = data.lang;
+    archetype.current = data.archetype;
+    lastTaste.current = data.lastTaste;
+    lastRun.current = data.lastRun;
+
+    setActiveChatId(chatId);
+    setItems(data.items);
+    setFilters(data.filters);
+    setCount(data.count);
+    setWeb(data.web);
+    setModel(data.model);
+    setLangState(data.lang);
+    setStage(data.stage);
+    setTurns(data.turns);
+    setDisliked(new Set(data.disliked));
+    setInput("");
+
+    setCurtainOpen(true);
+    setCurtainDone(true);
+  } catch (e) {
+    setHistoryError(errText(e));
+  } finally {
+    setOpeningChat(false);
+  }
+};
+
+const handleRenameChat = async (
+  chatId: string,
+  title: string
+) => {
+  if (busy || busyId !== null) return;
+
+  const cleanTitle = title.trim();
+
+  if (!cleanTitle) return;
+
+  if (cleanTitle.length > 100) {
+    setHistoryError(
+      lang === "Turkish"
+        ? "Sohbet başlığı en fazla 100 karakter olabilir."
+        : "Chat title cannot exceed 100 characters."
+    );
+    return;
+  }
+
+  setManagingChat(true);
+  setHistoryError("");
+
+  try {
+    await saveQueue.current;
+
+    const updated = await renameChat(chatId, {
+      title: cleanTitle,
+    });
+
+    setHistory((prev) =>
+      prev.map((chat) =>
+        chat.id === chatId ? updated : chat
+      )
+    );
+  } catch (e) {
+    setHistoryError(errText(e));
+  } finally {
+    setManagingChat(false);
+  }
+};
+
+const handleDeleteChat = async (chatId: string) => {
+  if (busy || busyId !== null) return;
+
+  setManagingChat(true);
+  setHistoryError("");
+
+  try {
+    await saveQueue.current;
+
+    await deleteChat(chatId);
+
+    queuedSnapshots.current.delete(chatId);
+
+    setHistory((prev) =>
+      prev.filter((chat) => chat.id !== chatId)
+    );
+
+    if (chatId === activeChatId) {
+      setActiveChatId(crypto.randomUUID());
+
+      resetAll();
+
+      setFilters({});
+      flowRef.current = "normal";
+
+      push({ kind: "welcome" });
+    }
+
+    setSaveError("");
+  } catch (e) {
+    setHistoryError(errText(e));
+  } finally {
+    setManagingChat(false);
+  }
+};
+
   const resetAll = () => {
     setItems([]);
     shown.current = new Set();
@@ -350,9 +731,10 @@ export default function App() {
   };
 
   function startMode(k: ModeKind) {
-    if (busy) return;
+    if (busy || busyId !== null) return;
     if (k === "films") return setFilmsOpen(true);
     if (k === "new") {
+      setActiveChatId(crypto.randomUUID());
       resetAll();
       push({ kind: "welcome" });
       return;
@@ -364,6 +746,9 @@ export default function App() {
       return void run({ mode: "watched" }, {}, "");
     }
     // chat / undecided: a fresh interview
+    lastRun.current = null;
+    archetype.current = "";
+    lastTaste.current = "";
     chatState.current = {};
     flowRef.current = k === "undecided" ? "undecided" : "normal";
     setStage("interview");
@@ -380,9 +765,18 @@ export default function App() {
     try {
       await sendFeedback({ title_id: t.id, title: t.title, action, card: t });
       shown.current.add(t.id);
-      const data = await recommend({
-        ...lr.base, said: lr.said, filters: lr.soft, locked: lr.locked, exclude_ids: [...shown.current],
-        count: 1, lang: langRef.current, model: model || undefined, web, archetype: archetype.current,
+           const data = await recommend({
+        ...lr.base,
+        said: lr.said,
+        filters: lr.soft,
+        locked: lr.locked,
+        exclude_ids: [...shown.current],
+        count: 1,
+        lang: langRef.current,
+        model: model || undefined,
+        web,
+        archetype: archetype.current,
+        fast_swap: true,
       });
       const fresh = data.picks[0];
       shown.current.add(fresh.id);
@@ -400,7 +794,32 @@ export default function App() {
       setBusyId(null);
     }
   };
+  const dislikeTitle = async (t: Title) => {
+    if (busyId || disliked.has(t.id)) return;
 
+    setBusyId(t.id);
+
+    try {
+      await sendFeedback({
+        title_id: t.id,
+        title: t.title,
+        action: "dislike",
+        card: t,
+      });
+
+      shown.current.add(t.id);
+
+      setDisliked((prev) => {
+        const next = new Set(prev);
+        next.add(t.id);
+        return next;
+      });
+    } catch (e) {
+      note(explain(e, filters).text);
+    } finally {
+      setBusyId(null);
+    }
+  };
   const toggleWatch = async (t: Title) => {
     const isSaved = saved.has(t.id);
     try {
@@ -442,7 +861,21 @@ export default function App() {
         </h1>
 
         <div className="grid gap-4 lg:grid-cols-[210px_minmax(0,1fr)_340px]">
-          <ModePanel onPick={startMode} disabled={busy} />
+          <div className="min-w-0 space-y-4 lg:self-start">
+            <ModePanel onPick={startMode} disabled={busy} />
+            <ChatHistory
+  chats={history}
+  loading={historyLoading}
+  error={saveError || historyError}
+  activeId={activeChatId}
+  disabled={busy || busyId !== null}
+  lang={lang}
+  onRefresh={() => void refreshHistory()}
+  onOpen={(id) => void openChat(id)}
+  onRename={(id, title) => void handleRenameChat(id, title)}
+onDelete={(id) => void handleDeleteChat(id)}
+/>
+          </div>
 
           <section className="relative self-start overflow-hidden rounded-md border-[6px] border-double border-gold bg-gradient-to-b from-[#1b1214] to-cinema shadow-[0_0_60px_rgba(212,175,55,0.2)]">
             <div className="flex items-center gap-3 border-b border-gold/30 bg-black/40 px-4 py-2">
@@ -460,10 +893,11 @@ export default function App() {
                   {it.kind === "bot" && (
                     <div className="space-y-2">
                       <Bubble who="bot">{it.text}</Bubble>
-                      {it.chips && it.chips.length > 0 && idx === lastIdx && !busy && (
+                      {it.chips && it.chips.length > 0 &&
+                        (idx === lastIdx || it.chips.some((c) => c.id.startsWith("ui:"))) && (
                         <div className="flex flex-wrap gap-2 pl-1">
                           {it.chips.map((c) => (
-                            <button key={c.id} onClick={() => onChip(c)} className="rounded-full border border-gold/60 bg-gold/10 px-3 py-1.5 font-mono text-sm text-gold transition hover:bg-gold hover:text-black">
+                            <button key={c.id} disabled={busy || idx !== lastIdx} onClick={() => onChip(c)} className="rounded-full border border-gold/60 bg-gold/10 px-3 py-1.5 font-mono text-sm text-gold transition hover:bg-gold hover:text-black">
                               {c.label}
                             </button>
                           ))}
@@ -520,16 +954,18 @@ export default function App() {
                       <div className="grid gap-4 [grid-template-columns:repeat(auto-fill,minmax(250px,1fr))]">
                         {it.data.picks.map((p) => (
                           <PosterCard
-                            key={p.id}
-                            title={p}
-                            saved={saved.has(p.id)}
-                            busy={busyId === p.id}
-                            lang={lang}
-                            model={model}
-                            onWatch={() => toggleWatch(p)}
-                            onSwap={() => replacePick(it.id, p, "swap")}
-                            onSeen={() => replacePick(it.id, p, "watched")}
-                          />
+  key={p.id}
+  title={p}
+  saved={saved.has(p.id)}
+  disliked={disliked.has(p.id)}
+  busy={busyId === p.id}
+  lang={lang}
+  model={model}
+  onWatch={() => toggleWatch(p)}
+  onSwap={() => replacePick(it.id, p, "swap")}
+  onSeen={() => replacePick(it.id, p, "watched")}
+  onDislike={() => dislikeTitle(p)}
+/>
                         ))}
                       </div>
                       <p className="text-center font-mono text-sm text-cream/50">
@@ -582,7 +1018,7 @@ export default function App() {
             setWeb={setWeb}
             setFilter={setFilter}
             setYears={setYears}
-            clear={() => setFilters({})}
+            clear={() => syncFilters({})}
             onQuickPick={quickPick}
             disabled={busy}
           />

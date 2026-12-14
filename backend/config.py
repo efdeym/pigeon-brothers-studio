@@ -16,7 +16,12 @@ EXTRAS_PATH = DATA_DIR / "extras.json"
 IMDB_CACHE_PATH = DATA_DIR / "imdb_ratings.json"
 
 EMBED_MODEL = "nomic-embed-text"
-CHAT_MODELS = ("qwen2.5:7b", "qwen2.5:3b", "llama3.2")
+CHAT_MODELS = (
+    "qwen2.5:1.5b",
+    "qwen2.5:3b",
+    "qwen2.5:7b",
+    "llama3.2",
+)
 KEEP_ALIVE = "30m"
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
