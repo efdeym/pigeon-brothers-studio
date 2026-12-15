@@ -58,7 +58,7 @@ def from_zodiac(sign: str) -> str:
     return ZODIAC.get(sign.strip().lower(), "")
 
 
-TIME = {"short": 100, "medium": 130}  # "long" = no limit
+TIME = {"short": 99, "medium": 130}  # "long" = no limit
 
 
 def from_test(answers: dict[str, str]) -> tuple[str, dict, str]:
