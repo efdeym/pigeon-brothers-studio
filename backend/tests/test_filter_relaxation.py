@@ -195,17 +195,18 @@ class FilterRelaxationTests(unittest.TestCase):
         self.assertEqual(["genres"], dropped)
 
     def recommend_with_mocked_pipeline(self, body, gather_result):
+        chosen = list(gather_result[0][:1])
         with patch.object(rec, "pick_model", return_value="mock-model"), patch.object(
             rec, "to_english", return_value="test taste"
         ), patch.object(rec, "embed_query", return_value=[0.0]), patch.object(
             rec, "gather", return_value=gather_result
         ) as gather, patch.object(
-            rec, "choose", return_value=("Intro", [candidate("movie-1")])
+            rec, "choose", return_value=("Intro", chosen)
         ), patch.object(
-            rec, "card", side_effect=lambda item, _i: {
+            rec, "card", side_effect=lambda item, _i, required_actor=None: {
                 "id": item["id"],
                 "source": item.get("source", "local"),
-            }
+            },
         ):
             result = main.recommend(body)
         return result, gather
@@ -244,7 +245,7 @@ class FilterRelaxationTests(unittest.TestCase):
             ),
         )
         result, gather = self.recommend_with_mocked_pipeline(
-            body, ([candidate("movie-1")], [], False, "off")
+            body, ([candidate("movie-1", country="JP", cert="PG-13")], [], False, "off")
         )
         args = gather.call_args.args
         effective_filters, locked_keys = args[1], args[2]
@@ -255,6 +256,31 @@ class FilterRelaxationTests(unittest.TestCase):
         self.assertEqual("PG-13", effective_filters["max_cert"])
         self.assertTrue({"genres", "country", "max_cert"}.issubset(locked_keys))
         self.assertEqual([], result["dropped"])
+
+    def test_fast_swap_keeps_actor_filter_and_returns_only_available_matches(self):
+        body = main.RecommendIn(
+            mode="mood",
+            text="Cem Yılmaz filmleri",
+            count=3,
+            fast_swap=True,
+            filters=main.Filters(person="Cem Yılmaz", person_role="cast"),
+        )
+        matching = candidate("movie-cem", person="Cem Yılmaz")
+        matching["title"] = "One Cem Yılmaz Film"
+        matching["cast"] = "Cem Yılmaz|Another Actor"
+        output = io.StringIO()
+        with redirect_stdout(output):
+            result, gather = self.recommend_with_mocked_pipeline(
+                body, ([matching], [], False, "off")
+            )
+
+        effective = gather.call_args.args[1]
+        self.assertEqual("Cem Yılmaz", effective["person"])
+        self.assertEqual("cast", effective["person_role"])
+        self.assertEqual(1, len(result["picks"]))
+        self.assertIn("One Cem Yılmaz Film", result["intro"])
+        self.assertIn('"person": "Cem Yılmaz"', output.getvalue())
+        self.assertIn('"person_role": "cast"', output.getvalue())
 
     def test_empty_candidates_map_to_no_match_api_error(self):
         body = main.RecommendIn(mode="mood", text="test taste", count=1)

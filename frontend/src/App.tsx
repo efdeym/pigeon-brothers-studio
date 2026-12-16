@@ -749,7 +749,6 @@ const handleDeleteChat = async (chatId: string) => {
 
       resetAll();
 
-      setFilters({});
       flowRef.current = "normal";
 
       push({ kind: "welcome" });
@@ -765,11 +764,13 @@ const handleDeleteChat = async (chatId: string) => {
 
   const resetAll = () => {
     setItems([]);
+    setFilters({});
     shown.current = new Set();
     chatState.current = {};
     lastRun.current = null;
     archetype.current = "";
     lastTaste.current = "";
+    flowRef.current = "normal";
     setTurns(0);
     setStage("idle");
     setInput("");

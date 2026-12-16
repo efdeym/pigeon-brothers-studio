@@ -48,6 +48,7 @@ export interface Filters {
   exclude_themes?: string[];
   country?: string;
   person?: string;
+  person_role?: "cast" | "director";
   max_cert?: string;
 }
 

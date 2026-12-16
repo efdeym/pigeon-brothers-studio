@@ -257,6 +257,70 @@ class SearchSourceTests(unittest.TestCase):
         discover = next(call for call in request.call_args_list if call.args[0] == "/discover/movie")
         self.assertEqual("42", discover.kwargs["with_keywords"])
 
+    def test_actor_filter_verifies_tmdb_cast_before_returning_candidates(self):
+        movies = [
+            {
+                "id": 43,
+                "title": "Cem Cast Movie",
+                "release_date": "2022-05-01",
+                "genre_ids": [35],
+                "overview": "A sufficiently long overview for the actor movie.",
+                "vote_average": 7.4,
+            },
+            {
+                "id": 44,
+                "title": "Cem Director Only",
+                "release_date": "2021-05-01",
+                "genre_ids": [35],
+                "overview": "A sufficiently long overview for the director movie.",
+                "vote_average": 7.4,
+            },
+        ]
+        credits = {
+            43: {
+                "cast": [
+                    {"name": f"Actor {number}"} for number in range(5)
+                ] + [{"name": "Cem Yılmaz"}],
+                "crew": [],
+            },
+            44: {
+                "cast": [{"name": "Different Actor"}],
+                "crew": [{"name": "Cem Yılmaz", "job": "Director"}],
+            },
+        }
+
+        def tmdb_response(path, **params):
+            if path == "/search/person":
+                return {"results": [{"id": 100, "name": "Cem Yılmaz"}]}
+            if path == "/discover/movie":
+                self.assertEqual("100", params["with_people"])
+                return {"results": movies, "total_pages": 1}
+            if path.endswith("/credits"):
+                return credits[int(path.split("/")[-2])]
+            self.fail(f"Unexpected TMDB path: {path}")
+
+        output = io.StringIO()
+        with patch.object(rec, "TMDB_API_KEY", "fake-key"), patch.object(
+            rec, "is_online", return_value=True
+        ), patch.object(
+            rec, "genre_maps", return_value=({"comedy": 35}, {35: "Comedy"})
+        ), patch.object(rec, "tmdb_get", side_effect=tmdb_response) as request:
+            with redirect_stdout(output):
+                found, note = rec.web_pool(
+                    {"person": "Cem Yılmaz", "person_role": "cast"},
+                    set(),
+                )
+
+        self.assertEqual("ok", note)
+        self.assertEqual(["movie-43"], [item["id"] for item in found])
+        self.assertTrue(rec.passes(found[0], {"person": "Cem Yılmaz", "person_role": "cast"}))
+        card = rec.card(found[0], 0, required_actor="Cem Yılmaz")
+        self.assertEqual("Cem Yılmaz", card["cast"][0])
+        self.assertTrue(any(call.args[0] == "/movie/43/credits" for call in request.call_args_list))
+        self.assertTrue(any(call.args[0] == "/movie/44/credits" for call in request.call_args_list))
+        self.assertIn('"with_people": "100"', output.getvalue())
+        self.assertIn('"person_role": "cast"', output.getvalue())
+
     def test_local_results_survive_web_search_error(self):
         local = candidate("movie-1")
         with patch.object(rec, "search", return_value=[local]), patch.object(

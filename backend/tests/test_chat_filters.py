@@ -54,6 +54,12 @@ class ChatFilterTests(unittest.TestCase):
         self.facets = patch.object(chat.rec, "facets", return_value={"genres": GENRES})
         self.facets.start()
         self.addCleanup(self.facets.stop)
+        self.people = patch.object(chat.rec, "people_in_text", return_value=[])
+        self.people.start()
+        self.addCleanup(self.people.stop)
+        self.person_role = patch.object(chat.rec, "person_role", return_value="cast")
+        self.person_role.start()
+        self.addCleanup(self.person_role.stop)
 
     def absorb(self, slot, text, state=None, refine=False):
         state = state or state_for(slot)
@@ -131,6 +137,24 @@ class ChatFilterTests(unittest.TestCase):
             with self.subTest(phrase=phrase):
                 self.assertNotIn("country", chat.parse_text(phrase, GENRES)["filters"])
         self.assertEqual("FR", chat.parse_text("Fransız filmi istiyorum", GENRES)["filters"]["country"])
+
+    def test_new_chat_state_does_not_carry_old_genre_or_country_into_actor_search(self):
+        previous = chat.new_state("normal")
+        previous["filters"] = chat.parse_text("Fantasy + USA", GENRES)["filters"]
+        self.assertEqual(["Fantasy"], previous["filters"]["genres"])
+        self.assertEqual("US", previous["filters"]["country"])
+
+        fresh = chat.new_state("normal")
+        with patch.object(chat.rec, "people_in_text", return_value=["Cem Yılmaz"]):
+            result = chat.run(
+                "refine", "Cem Yılmaz filmleri", "", fresh,
+                "Turkish", {}, "normal",
+            )
+
+        self.assertEqual("Cem Yılmaz", result["filters"]["person"])
+        self.assertEqual("cast", result["filters"]["person_role"])
+        self.assertNotIn("genres", result["filters"])
+        self.assertNotIn("country", result["filters"])
 
     def test_turkish_inflected_genres_keep_negation_as_exclusion(self):
         self.assertEqual(

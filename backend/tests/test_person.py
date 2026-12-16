@@ -16,6 +16,14 @@ class TestPersonPreference(unittest.TestCase):
             chat.rec,
             "people_search",
             return_value=people or []
+        ), patch.object(
+            chat.rec,
+            "people_in_text",
+            return_value=[],
+        ), patch.object(
+            chat.rec,
+            "person_role",
+            return_value="cast",
         ):
             return chat.absorb(
                 self.state,
@@ -35,6 +43,16 @@ class TestPersonPreference(unittest.TestCase):
             "Leonardo DiCaprio"
         )
 
+    def test_actor_in_first_message_becomes_a_cast_filter(self):
+        state = chat.new_state("normal")
+        with patch.object(chat.rec, "people_in_text", return_value=["Cem Yılmaz"]), patch.object(
+            chat.rec, "person_role", return_value="cast"
+        ):
+            chat.absorb(state, "Cem Yılmaz filmleri", "", self.genres, refine=False)
+
+        self.assertEqual("Cem Yılmaz", state["filters"]["person"])
+        self.assertEqual("cast", state["filters"]["person_role"])
+
     def test_valid_director(self):
         self.apply_text(
             "Christopher Nolan",
@@ -51,6 +69,7 @@ class TestPersonPreference(unittest.TestCase):
         )
         self.assertTrue(found)
         self.assertNotIn("person", self.state["filters"])
+        self.assertNotIn("person_role", self.state["filters"])
 
     def test_original_bug(self):
         found = self.apply_text(

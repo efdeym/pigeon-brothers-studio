@@ -109,6 +109,37 @@ class PassesFilterTests(unittest.TestCase):
             {"required_themes": ["yilbasi"]},
         )
 
+    def test_cast_filter_rejects_director_only_and_unrelated_actors(self):
+        filters = {"person": "Cem Yılmaz", "person_role": "cast"}
+        self.check_passes(
+            True,
+            movie(cast="Cem Yılmaz|Alex Actor"),
+            filters,
+        )
+        self.check_passes(
+            False,
+            movie(cast="Alex Actor", director="Cem Yılmaz"),
+            filters,
+        )
+        self.check_passes(
+            False,
+            movie(cast="Cem Yılmaz Jr."),
+            filters,
+        )
+
+    def test_web_cast_filter_requires_verified_cast_metadata(self):
+        filters = {"person": "Cem Yılmaz", "person_role": "cast"}
+        self.check_passes(
+            True,
+            movie(source="web", cast="Cem Yılmaz|Alex Actor"),
+            filters,
+        )
+        self.check_passes(
+            False,
+            movie(source="web", cast="Alex Actor"),
+            filters,
+        )
+
     def test_missing_genre_fails_inclusion_filter(self):
         self.check_passes(False, movie(genres=None), {"genres": ["Comedy"]})
 

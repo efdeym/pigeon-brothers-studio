@@ -497,9 +497,26 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
         country_matches.sort(key=lambda item: item[0])
         f["country"] = country_matches[-1][1]
 
+    mentioned_people = rec.people_in_text(text)
+    if len(mentioned_people) == 1:
+        person = mentioned_people[0]
+        role_text = re.sub(
+            rf"(?<![a-z0-9]){re.escape(norm_text(person))}(?![a-z0-9])",
+            " ",
+            n,
+        )
+        if re.search(r"\b(yönetmen|yonetmen|yönetti|yonetti|director|directed)\b", role_text):
+            role = "director"
+        elif re.search(r"\b(oyuncu|oynad\w*|rol\s+ald\w*|actor|actress|starring|cast)\b", role_text):
+            role = "cast"
+        else:
+            role = rec.person_role(person) or "cast"
+        f["person"] = person
+        f["person_role"] = role
+
     key_slot = {"max_cert": "age", "genres": "genre", "exclude_genres": "genre", "min_year": "era",
                 "max_year": "era", "country": "country", "min_rating": "extra",
-                "required_themes": "extra"}
+                "required_themes": "extra", "person": "person"}
     hits |= {key_slot[k] for k in f if k in key_slot}
     if moods:
         hits.add("mood")
@@ -711,7 +728,13 @@ def _is_skip(text: str) -> bool:
     normalized = norm_text(text).casefold()
     normalized = re.sub(r"(?<=\w)['’](?=\w)", "", normalized)
     normalized = re.sub(r"[^a-z0-9]+", " ", normalized).strip()
-    return normalized in SKIP_RESPONSES
+    if normalized in SKIP_RESPONSES:
+        return True
+    return bool(re.search(
+        r"\b(?:oyuncu|yonetmen|actor|actress|director)\b.*"
+        r"\b(?:tercihim yok|tercih yok|fark etmez|no preference|doesnt matter|does not matter)\b",
+        normalized,
+    ))
 
 
 def _mark_skipped(st: dict, slot: str) -> None:
@@ -739,6 +762,9 @@ def absorb(st: dict, text: str, chip_id: str, genres: list[str], refine: bool) -
     st["rating_source"] = None
 
     if chip_id == "skip" or (text and not chip_id and _is_skip(text)):
+        if slot == "person":
+            st["filters"].pop("person", None)
+            st["filters"].pop("person_role", None)
         _mark_skipped(st, slot)
         return True
 
@@ -793,6 +819,7 @@ def absorb(st: dict, text: str, chip_id: str, genres: list[str], refine: bool) -
                 person = _match_person(text)
                 if person:
                     st["filters"]["person"] = person
+                    st["filters"]["person_role"] = rec.person_role(person) or "cast"
                     found = True
             elif slot == "age" and not refine and "min_rating" not in parsed["filters"]:
                 a = _age_from(n)

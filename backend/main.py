@@ -40,6 +40,7 @@ class Filters(BaseModel):
     genres_all: bool = False       # True: seçilen türlerin HEPSİ gerekli
     country: str | None = None
     person: str | None = None
+    person_role: str | None = None
     max_cert: str | None = None
 
 
@@ -341,6 +342,16 @@ def recommend(body: RecommendIn):
 
         print(f"[PERF] AI selection: {time.perf_counter() - t:.2f}s", flush=True)
 
+    picks = [pick for pick in picks if rec.passes(pick, filters)]
+    if not picks:
+        raise HTTPException(404, {
+            "code": "NO_MATCH",
+            "web": web_note,
+            "relaxed": bool(dropped),
+            "dropped": dropped,
+        })
+    intro = rec.intro_for_picks(picks, lang)
+
     print(f"[PERF] Before response: {time.perf_counter() - total_start:.2f}s", flush=True)
     return {
         "archetype": archetype or vibes.DEFAULT_ARCHETYPE,
@@ -349,7 +360,15 @@ def recommend(body: RecommendIn):
         "dropped": dropped,
         "used_web": used_web,
         "query": english,
-        "picks": [rec.card(p, i) for i, p in enumerate(picks)],
+        "picks": [
+            rec.card(
+                p,
+                i,
+                required_actor=filters["person"]
+                if filters.get("person_role") == "cast" else None,
+            )
+            for i, p in enumerate(picks)
+        ],
         "ticket": {
             "date": datetime.date.today().isoformat(),
             "seat": f"ROW: {random.choice('ABCDEFGH')} - SEAT: {random.randint(1, 24)}",
