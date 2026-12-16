@@ -69,9 +69,15 @@ export const searchTitles = (text: string) =>
 export const aiCheck = (model?: string) => call<AiCheck>(`/api/ai-check${model ? `?model=${q(model)}` : ""}`);
 export const getImdb = (imdbId: string) =>
   call<{ rating: number | null; enabled: boolean }>(`/api/imdb?imdb_id=${q(imdbId)}`);
-export const getBuzz = (p: { title: string; year: number; lang: string; model?: string }) => {
-  const params = new URLSearchParams({ title: p.title, year: String(p.year), lang: p.lang });
+export const getBuzz = (p: { title: string; year: number; tmdb_id: number; lang: string; model?: string; people: string[] }) => {
+  const params = new URLSearchParams({
+    title: p.title,
+    year: String(p.year),
+    tmdb_id: String(p.tmdb_id),
+    lang: p.lang,
+  });
   if (p.model) params.set("model", p.model);
+  p.people.forEach((person) => params.append("people", person));
   return call<{ summary: string; sources: { title: string; href: string }[] }>(`/api/buzz?${params}`);
 };
 // ---- Chat history API ----

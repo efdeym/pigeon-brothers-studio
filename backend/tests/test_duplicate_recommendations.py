@@ -199,7 +199,11 @@ class DuplicateRecommendationTests(unittest.TestCase):
             rec, "embed_query", return_value=[0.0]
         ), patch.object(rec, "gather", side_effect=gather), patch.object(
             rec, "choose", return_value=("Intro", [{**item, "why": "A comedy film."}])
-        ), patch.object(rec, "card", side_effect=lambda pick, _i: {"id": pick["id"]}):
+        ), patch.object(
+            rec,
+            "card",
+            side_effect=lambda pick, _i, required_actor=None: {"id": pick["id"]},
+        ):
             main.recommend(body)
 
         self.assertEqual({shown_id} | persisted_ids, observed["exclude"])

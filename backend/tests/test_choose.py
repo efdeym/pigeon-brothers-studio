@@ -49,10 +49,26 @@ class TestChoose(unittest.TestCase):
         self.assertEqual(len(picks), 1)
 
     def test_two_candidates_requested_three(self):
-        _, picks, _ = self.choose_movies(
+        intro, picks, _ = self.choose_movies(
             [self.candidate("1"), self.candidate("2")], []
         )
         self.assertEqual(len(picks), 2)
+        self.assertIn("Film 1", intro)
+        self.assertIn("Film 2", intro)
+        self.assertEqual(
+            [f"Film {number}" for number in ("1", "2")],
+            [pick["title"] for pick in picks],
+        )
+
+    def test_intro_lists_only_the_selected_cards(self):
+        intro, picks, _ = self.choose_movies(
+            [self.candidate("1"), self.candidate("2")],
+            [{"id": "2"}],
+            count=1,
+        )
+        self.assertEqual(["Film 2"], [pick["title"] for pick in picks])
+        self.assertIn("Film 2", intro)
+        self.assertNotIn("Film 1", intro)
 
     def test_no_candidates(self):
         _, picks, mock_chat = self.choose_movies([], [])

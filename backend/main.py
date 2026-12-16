@@ -1,12 +1,13 @@
 """Pigeon Brothers Studio API. Run: uvicorn main:app --reload --port 8000"""
 
 import datetime
+import json
 import random
 import time
 
 import numpy as np
 import ollama
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -35,9 +36,13 @@ class Filters(BaseModel):
     genres: list[str] = []
     exclude_genres: list[str] = []
     exclude_themes: list[str] = []
+    exclude_collections: list[str] = []
+    required_themes: list[str] = []
+    genres_all: bool = False       # True: seçilen türlerin HEPSİ gerekli
+    arthouse: bool = False
     country: str | None = None
-    language: str | None = None
     person: str | None = None
+    person_role: str | None = None
     max_cert: str | None = None
 
 
@@ -51,7 +56,7 @@ class RecommendIn(BaseModel):
     said: str = ""                 # the viewer's own words
     zodiac: str | None = None
     answers: dict[str, str] = {}
-    filters: Filters = Filters()   # derived from the chat: soft ones may be loosened
+    filters: Filters = Filters()   # chat-requested filters are preserved during search
     locked: Filters = Filters()    # set in the filter panel: never loosened
     exclude_ids: list[str] = []
     count: int = 3
@@ -177,7 +182,7 @@ def ai_check(model: str | None = None):
 
 @app.post("/api/chat")
 def chat_endpoint(body: ChatIn):
-    lang = body.lang or rec.detect_lang(body.text) or "English"
+    lang = rec.detect_lang(body.text) or body.lang or "English"
     try:
         return chat.run(body.action, body.text, body.chip_id, body.state, lang,
                         active(body.ui_filters), body.flow)
@@ -199,11 +204,15 @@ def recommend(body: RecommendIn):
     soft, locked = active(body.filters), active(body.locked)
     filters = {**soft, **locked}
 
-    # Preserve all explicitly requested user filters.
-    locked_keys = set(locked) | set(soft)
+    # A chat filter is just as explicit as a panel filter; never silently drop it.
+    locked_keys = set(soft) | set(locked)
 
     archetype, said = body.archetype, body.said
-    lang = body.lang or rec.detect_lang(said or body.text) or "English"
+    latest_user_text = said.rsplit(" ; ", 1)[-1] if said else body.text
+    lang = (
+        rec.detect_lang(latest_user_text)
+        or (body.lang if body.lang in {"English", "Turkish"} else "English")
+    )
 
     if body.mode == "watched":
         entries = db.items("watched")
@@ -239,7 +248,6 @@ def recommend(body: RecommendIn):
 
                 soft = chat.merge(soft, explicit_filters)
                 filters = {**soft, **locked}
-                locked_keys.update(explicit_filters)
 
                 query = user_text
             else:
@@ -259,12 +267,29 @@ def recommend(body: RecommendIn):
     exclude = set(body.exclude_ids) | db.excluded_ids()
     excluded_movies_fn = getattr(db, "excluded_movies", None)
     excluded_movies = excluded_movies_fn() if callable(excluded_movies_fn) else []
+    unrecognized_exclusions = []
     try:
         t = time.perf_counter()
+
+        resolved_collections = []
+        for collection_name in filters.get("exclude_collections", []):
+            if rec._collection_movie_ids(collection_name):
+                resolved_collections.append(collection_name)
+            else:
+                unrecognized_exclusions.append(collection_name)
+        if "exclude_collections" in filters:
+            filters["exclude_collections"] = resolved_collections
+            if not resolved_collections:
+                filters.pop("exclude_collections")
 
         gather_args = (
             vec, filters, locked_keys, exclude, body.count,
             body.web,
+        )
+        print(
+            "[FILTERS] effective recommendation filters "
+            + json.dumps(filters, ensure_ascii=False, sort_keys=True),
+            flush=True,
         )
         if excluded_movies:
             cands, dropped, used_web, web_note = rec.gather(
@@ -282,14 +307,37 @@ def recommend(body: RecommendIn):
         print(f"[PERF] Web used: {used_web}", flush=True)
         print(f"[PERF] Web status: {web_note}", flush=True)
 
+    except rec.CollectionLookupError as err:
+        print(f"[FILTERS] series exclusion lookup failed: {err}", flush=True)
+        raise HTTPException(
+            503, "Seri filtresi doğrulanamadı. Lütfen tekrar deneyin."
+        ) from err
     except Exception as err:  # noqa: BLE001
         raise HTTPException(503, f"Film index not ready: run python ingest.py ({err})") from err
     if not cands:
+        if filters.get("required_themes"):
+            raise HTTPException(404, {
+                "code": "THEME_NO_MATCH",
+                "required_themes": filters["required_themes"],
+                "web": web_note,
+                **(
+                    {"unrecognized_exclusions": unrecognized_exclusions}
+                    if unrecognized_exclusions else {}
+                ),
+                "relaxable": [
+                    "genres", "min_year", "max_year", "country", "max_cert",
+                    "max_runtime", "min_rating", "person",
+                ],
+            })
         raise HTTPException(404, {
             "code": "NO_MATCH",
             "web": web_note,
             "relaxed": bool(dropped),
             "dropped": dropped,
+            **(
+                {"unrecognized_exclusions": unrecognized_exclusions}
+                if unrecognized_exclusions else {}
+            ),
         })
 
     if body.fast_swap:
@@ -324,6 +372,32 @@ def recommend(body: RecommendIn):
 
         print(f"[PERF] AI selection: {time.perf_counter() - t:.2f}s", flush=True)
 
+    effective_filters = dict(filters)
+    for key in dropped:
+        effective_filters.pop(key, None)
+    picks = [pick for pick in picks if rec.passes(pick, effective_filters)]
+    if not picks:
+        raise HTTPException(404, {
+            "code": "NO_MATCH",
+            "web": web_note,
+            "relaxed": bool(dropped),
+            "dropped": dropped,
+            **(
+                {"unrecognized_exclusions": unrecognized_exclusions}
+                if unrecognized_exclusions else {}
+            ),
+        })
+    try:
+        picks = rec.localize_picks(picks, lang, model)
+    except RuntimeError as err:
+        message = (
+            "Türkçe film özeti hazırlanamadı. Lütfen tekrar deneyin."
+            if lang == "Turkish" else "Film text could not be localized. Please try again."
+        )
+        raise HTTPException(503, message) from err
+
+    intro = rec.intro_for_picks(picks, lang)
+
     print(f"[PERF] Before response: {time.perf_counter() - total_start:.2f}s", flush=True)
     return {
         "archetype": archetype or vibes.DEFAULT_ARCHETYPE,
@@ -331,8 +405,21 @@ def recommend(body: RecommendIn):
         "relaxed": bool(dropped),
         "dropped": dropped,
         "used_web": used_web,
+        **(
+            {"unrecognized_exclusions": unrecognized_exclusions}
+            if unrecognized_exclusions else {}
+        ),
         "query": english,
-        "picks": [rec.card(p, i) for i, p in enumerate(picks)],
+        "picks": [
+            rec.card(
+                p,
+                i,
+                required_actor=effective_filters["person"]
+                if effective_filters.get("person_role") == "cast" else None,
+                lang=lang,
+            )
+            for i, p in enumerate(picks)
+        ],
         "ticket": {
             "date": datetime.date.today().isoformat(),
             "seat": f"ROW: {random.choice('ABCDEFGH')} - SEAT: {random.randint(1, 24)}",
@@ -346,14 +433,26 @@ def imdb(imdb_id: str):
 
 
 @app.get("/api/buzz")
-def buzz(title: str, year: int = 0, lang: str = "English", model: str | None = None):
+def buzz(
+    title: str,
+    year: int = 0,
+    lang: str = "English",
+    model: str | None = None,
+    tmdb_id: int = 0,
+    people: list[str] | None = Query(default=None),
+):
     m = rec.pick_model(model)
     if not m:
         raise HTTPException(503, "No chat model found.")
     try:
-        return rec.buzz(title, year, m) # no pre-check: show the real error if it fails
+        return rec.buzz(title, year, m, lang, tmdb_id, people or [])
     except Exception as err:  # noqa: BLE001
-        raise HTTPException(502, f"Web search failed: {err}") from err
+        print(f"[LOCALIZATION] review summary failed: {err}", flush=True)
+        message = (
+            "Yorum özeti hazırlanamadı. Lütfen tekrar deneyin."
+            if lang == "Turkish" else "Review summary could not be prepared. Please try again."
+        )
+        raise HTTPException(502, message) from err
 
 
 @app.post("/api/feedback")

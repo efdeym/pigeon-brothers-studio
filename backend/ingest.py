@@ -26,6 +26,7 @@ SOURCES = [
             "overview": "overview",
             "rating": "vote_average",
             "votes": "vote_count",
+            "popularity": "popularity",
             "runtime": "runtime",
             "language": "original_language",
             "countries": "production_countries",
@@ -40,7 +41,7 @@ SOURCES = [
         "map": {
             "tmdb_id": "id", "title": "title", "year": "release_date", "genres": "genres",
             "keywords": None, "overview": "overview", "rating": "vote_average",
-            "votes": "vote_count", "runtime": "runtime", "language": "original_language",
+            "votes": "vote_count", "popularity": None, "runtime": "runtime", "language": "original_language",
             "countries": "countries", "country_names": "country_names",
             "director": "director", "cast": "cast",
         },
@@ -94,7 +95,7 @@ def load_source(src: dict) -> pd.DataFrame:
     out["type"] = src["type"]
     out["tmdb_id"] = pd.to_numeric(out["tmdb_id"], errors="coerce").fillna(0).astype(int)
     out["year"] = pd.to_numeric(out["year"].astype(str).str.extract(r"(\d{4})")[0], errors="coerce")
-    for col in ("rating", "votes", "runtime"):
+    for col in ("rating", "votes", "popularity", "runtime"):
         out[col] = pd.to_numeric(out[col], errors="coerce").fillna(0)
     out["genres"] = out["genres"].map(to_names)
     out["keywords"] = out["keywords"].map(to_names)
@@ -158,7 +159,10 @@ def main() -> None:
                     "year": int(r.year),
                     "type": r.type,
                     "genres": r.genres,
+                    "keywords": r.keywords,
                     "rating": float(r.rating),
+                    "vote_count": int(r.votes),
+                    "popularity": float(r.popularity),
                     "runtime": int(r.runtime),
                     "director": r.director,
                     "cast": r.cast,

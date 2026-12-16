@@ -1,4 +1,6 @@
+import io
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 from test_recommender_passes import rec
@@ -34,7 +36,37 @@ class SearchSourceTests(unittest.TestCase):
         self.old_imdb = rec._imdb
         self.addCleanup(setattr, rec, "_index", self.old_index)
         self.addCleanup(setattr, rec, "_imdb", self.old_imdb)
+        rec._holiday_keyword_ids.cache_clear()
+        self.addCleanup(rec._holiday_keyword_ids.cache_clear)
+        rec._halloween_keyword_id.cache_clear()
+        self.addCleanup(rec._halloween_keyword_id.cache_clear)
+        rec._violence_keyword_ids.cache_clear()
+        self.addCleanup(rec._violence_keyword_ids.cache_clear)
+        rec._superhero_keyword_id.cache_clear()
+        self.addCleanup(rec._superhero_keyword_id.cache_clear)
+        rec._resolve_collection_movie_ids.cache_clear()
+        self.addCleanup(rec._resolve_collection_movie_ids.cache_clear)
         rec._imdb = None
+
+    def test_language_detection_handles_ascii_turkish_and_english_requests(self):
+        self.assertEqual("Turkish", rec.detect_lang("romantik komedi"))
+        self.assertEqual("English", rec.detect_lang("I want a romantic comedy"))
+
+    def test_explicit_person_lookup_queries_tmdb_search_person(self):
+        output = io.StringIO()
+
+        def tmdb_response(path, **params):
+            self.assertEqual("/search/person", path)
+            self.assertEqual("Emma Watsn", params["query"])
+            return {"results": [{"id": 1, "name": "Emma Watson"}]}
+
+        with redirect_stdout(output), patch.object(
+            rec, "web_status", return_value="ok"
+        ), patch.object(rec, "tmdb_get", side_effect=tmdb_response):
+            names = rec.search_person("Emma Watsn", 8)
+
+        self.assertEqual(["Emma Watson"], names)
+        self.assertIn('TMDB /search/person {"query": "Emma Watsn"}', output.getvalue())
 
     def test_sufficient_local_results_skip_web_and_card_as_local(self):
         local = [candidate("movie-1"), candidate("movie-2", score=0.8)]
@@ -113,6 +145,24 @@ class SearchSourceTests(unittest.TestCase):
         self.assertEqual("offline", note)
         request.assert_not_called()
 
+    def test_collection_filter_fails_explicitly_without_tmdb(self):
+        with patch.object(rec, "TMDB_API_KEY", ""), patch.object(
+            rec, "is_online", return_value=True
+        ), patch.object(rec, "tmdb_get") as request:
+            with self.assertRaisesRegex(rec.CollectionLookupError, "cannot safely exclude"):
+                rec._collection_movie_ids("Harry Potter")
+        request.assert_not_called()
+
+    def test_unknown_collection_is_logged_and_returns_no_exclusions(self):
+        output = io.StringIO()
+        with patch.object(rec, "TMDB_API_KEY", "fake-key"), patch.object(
+            rec, "is_online", return_value=True
+        ), patch.object(
+            rec, "tmdb_get", return_value={"results": [{"id": 5, "name": "Other Collection"}]}
+        ), redirect_stdout(output):
+            self.assertEqual((), rec._collection_movie_ids("Unknown Series"))
+        self.assertIn("no TMDB collection match", output.getvalue())
+
     def test_invalid_key_request_failure_is_reported_as_web_error(self):
         with patch.object(rec, "TMDB_API_KEY", "invalid-key"), patch.object(
             rec, "is_online", return_value=True
@@ -156,6 +206,315 @@ class SearchSourceTests(unittest.TestCase):
         self.assertEqual(1, len(found))
         self.assertEqual("web", found[0]["source"])
         self.assertEqual("movie-42", found[0]["id"])
+
+    def test_holiday_theme_sends_or_keywords_and_and_genres_to_tmdb(self):
+        movie = {
+            "id": 42,
+            "title": "Holiday Romance",
+            "release_date": "2022-12-20",
+            "genre_ids": [35, 10749],
+            "overview": "A winter story without holiday keywords.",
+            "vote_average": 7.4,
+        }
+
+        def tmdb_response(path, **params):
+            if path == "/search/keyword":
+                keyword_id = 207317 if params["query"] == "christmas" else 613
+                name = "Christmas" if params["query"] == "christmas" else "New Year's Eve"
+                return {"results": [{"id": keyword_id, "name": name}]}
+            if path == "/discover/movie":
+                return {"results": [movie], "total_pages": 1}
+            self.fail(f"Unexpected TMDB path: {path}")
+
+        output = io.StringIO()
+        with patch.object(rec, "TMDB_API_KEY", "fake-key"), patch.object(
+            rec, "is_online", return_value=True
+        ), patch.object(
+            rec, "genre_maps", return_value=(
+                {"comedy": 35, "romance": 10749, "horror": 27},
+                {35: "Comedy", 10749: "Romance", 27: "Horror"},
+            )
+        ), patch.object(rec, "tmdb_get", side_effect=tmdb_response) as request:
+            with redirect_stdout(output):
+                found, note = rec.web_pool(
+                    {
+                        "genres": ["Comedy", "Romance"],
+                        "genres_all": True,
+                        "exclude_genres": ["Horror", "Romance"],
+                        "required_themes": ["yilbasi"],
+                    },
+                    set(),
+                )
+
+        self.assertEqual("ok", note)
+        self.assertEqual(["yilbasi"], found[0]["_matched_themes"])
+        request.assert_any_call("/search/keyword", query="christmas")
+        request.assert_any_call("/search/keyword", query="new year's eve")
+        discover = next(call for call in request.call_args_list if call.args[0] == "/discover/movie")
+        self.assertEqual("35,10749", discover.kwargs["with_genres"])
+        self.assertEqual("27,10749", discover.kwargs["without_genres"])
+        self.assertEqual("207317|613", discover.kwargs["with_keywords"])
+        self.assertNotIn("with_origin_country", discover.kwargs)
+        self.assertIn('"with_genres": "35,10749"', output.getvalue())
+        self.assertIn('"without_genres": "27,10749"', output.getvalue())
+        self.assertIn('"with_keywords": "207317|613"', output.getvalue())
+        self.assertNotIn("with_origin_country", output.getvalue())
+
+    def test_halloween_animation_and_violence_limits_reach_tmdb(self):
+        movie = {
+            "id": 43,
+            "title": "Halloween Animation",
+            "release_date": "2022-10-28",
+            "genre_ids": [16],
+            "overview": "An animated Halloween story.",
+            "vote_average": 7.4,
+        }
+
+        def tmdb_response(path, **params):
+            if path == "/search/keyword":
+                names = {
+                    "halloween": (3338, "Halloween"),
+                    "violence": (10937, "violence"),
+                    "gore": (12339, "gore"),
+                }
+                keyword_id, name = names[params["query"]]
+                return {"results": [{"id": keyword_id, "name": name}]}
+            if path == "/discover/movie":
+                return {"results": [movie], "total_pages": 1}
+            self.fail(f"Unexpected TMDB path: {path}")
+
+        with patch.object(rec, "TMDB_API_KEY", "fake-key"), patch.object(
+            rec, "is_online", return_value=True
+        ), patch.object(
+            rec, "genre_maps", return_value=(
+                {"animation": 16, "horror": 27},
+                {16: "Animation", 27: "Horror"},
+            )
+        ), patch.object(rec, "tmdb_get", side_effect=tmdb_response) as request:
+            found, note = rec.web_pool(
+                {
+                    "genres": ["Animation"],
+                    "required_themes": ["halloween"],
+                    "max_cert": "PG-13",
+                    "exclude_themes": ["gore"],
+                },
+                set(),
+            )
+
+        self.assertEqual("ok", note)
+        self.assertEqual(["Animation"], [found[0]["genres"]])
+        self.assertEqual(["halloween"], found[0]["_matched_themes"])
+        discover = next(call for call in request.call_args_list if call.args[0] == "/discover/movie")
+        self.assertEqual("16", discover.kwargs["with_genres"])
+        self.assertEqual("3338", discover.kwargs["with_keywords"])
+        self.assertEqual("10937|12339", discover.kwargs["without_keywords"])
+        self.assertEqual("PG-13", discover.kwargs["certification.lte"])
+        self.assertEqual("US", discover.kwargs["certification_country"])
+
+    def test_arthouse_discover_excludes_family_and_sets_rating_vote_limits(self):
+        movie = {
+            "id": 88,
+            "title": "Small Festival Film",
+            "release_date": "2021-05-01",
+            "genre_ids": [18],
+            "overview": "An independent story long enough for the recommendation test.",
+            "vote_average": 8.1,
+            "vote_count": 120,
+            "popularity": 14.0,
+        }
+
+        with patch.object(rec, "TMDB_API_KEY", "fake-key"), patch.object(
+            rec, "is_online", return_value=True
+        ), patch.object(
+            rec, "genre_maps", return_value=(
+                {"drama": 18, "family": 10751},
+                {18: "Drama", 10751: "Family"},
+            )
+        ), patch.object(
+            rec, "tmdb_get", return_value={"results": [movie], "total_pages": 1}
+        ) as request:
+            found, note = rec.web_pool({"arthouse": True}, set())
+
+        self.assertEqual("ok", note)
+        self.assertEqual(1, len(found))
+        discover = next(call for call in request.call_args_list if call.args[0] == "/discover/movie")
+        self.assertEqual("popularity.asc", discover.kwargs["sort_by"])
+        self.assertEqual(7.0, discover.kwargs["vote_average.gte"])
+        self.assertEqual(50, discover.kwargs["vote_count.gte"])
+        self.assertEqual(5000, discover.kwargs["vote_count.lte"])
+        self.assertEqual("10751", discover.kwargs["without_genres"])
+        self.assertEqual(120, found[0]["vote_count"])
+        self.assertEqual(14.0, found[0]["popularity"])
+
+    def test_holiday_theme_searches_web_even_if_local_count_is_sufficient(self):
+        local = [candidate("local-1"), candidate("local-2")]
+        with patch.object(rec, "search", return_value=local), patch.object(
+            rec, "web_ranked", return_value=([], "ok")
+        ) as web:
+            rec.gather(
+                [0.0], {"required_themes": ["yilbasi"]}, set(), set(),
+                need=2, use_web=True,
+            )
+        web.assert_called_once()
+
+    def test_superhero_theme_uses_tmdb_keyword_search(self):
+        movie = {
+            "id": 43,
+            "title": "Mock Superhero",
+            "release_date": "2022-05-01",
+            "genre_ids": [28],
+            "overview": "A story from the city.",
+            "vote_average": 7.4,
+        }
+
+        def tmdb_response(path, **params):
+            if path == "/search/keyword":
+                self.assertEqual("superhero", params["query"])
+                return {"results": [{"id": 42, "name": "Superhero"}]}
+            if path == "/discover/movie":
+                return {"results": [movie], "total_pages": 1}
+            self.fail(f"Unexpected TMDB path: {path}")
+
+        with patch.object(rec, "TMDB_API_KEY", "fake-key"), patch.object(
+            rec, "is_online", return_value=True
+        ), patch.object(
+            rec, "genre_maps", return_value=({"action": 28}, {28: "Action"})
+        ), patch.object(rec, "tmdb_get", side_effect=tmdb_response) as request:
+            found, note = rec.web_pool(
+                {"required_themes": ["superkahraman"]},
+                set(),
+            )
+
+        self.assertEqual("ok", note)
+        self.assertEqual(["superkahraman"], found[0]["_matched_themes"])
+        discover = next(call for call in request.call_args_list if call.args[0] == "/discover/movie")
+        self.assertEqual("42", discover.kwargs["with_keywords"])
+
+    def test_actor_filter_verifies_tmdb_cast_before_returning_candidates(self):
+        movies = [
+            {
+                "id": 43,
+                "title": "Cem Cast Movie",
+                "release_date": "2022-05-01",
+                "genre_ids": [35],
+                "overview": "A sufficiently long overview for the actor movie.",
+                "vote_average": 7.4,
+            },
+            {
+                "id": 44,
+                "title": "Cem Director Only",
+                "release_date": "2021-05-01",
+                "genre_ids": [35],
+                "overview": "A sufficiently long overview for the director movie.",
+                "vote_average": 7.4,
+            },
+        ]
+        credits = {
+            43: {
+                "cast": [
+                    {"name": f"Actor {number}"} for number in range(5)
+                ] + [{"name": "Cem Yılmaz"}],
+                "crew": [],
+            },
+            44: {
+                "cast": [{"name": "Different Actor"}],
+                "crew": [{"name": "Cem Yılmaz", "job": "Director"}],
+            },
+        }
+
+        def tmdb_response(path, **params):
+            if path == "/search/person":
+                return {"results": [{"id": 100, "name": "Cem Yılmaz"}]}
+            if path == "/discover/movie":
+                self.assertEqual("100", params["with_people"])
+                return {"results": movies, "total_pages": 1}
+            if path.endswith("/credits"):
+                return credits[int(path.split("/")[-2])]
+            self.fail(f"Unexpected TMDB path: {path}")
+
+        output = io.StringIO()
+        with patch.object(rec, "TMDB_API_KEY", "fake-key"), patch.object(
+            rec, "is_online", return_value=True
+        ), patch.object(
+            rec, "genre_maps", return_value=({"comedy": 35}, {35: "Comedy"})
+        ), patch.object(rec, "tmdb_get", side_effect=tmdb_response) as request:
+            with redirect_stdout(output):
+                found, note = rec.web_pool(
+                    {"person": "Cem Yılmaz", "person_role": "cast"},
+                    set(),
+                )
+
+        self.assertEqual("ok", note)
+        self.assertEqual(["movie-43"], [item["id"] for item in found])
+        self.assertTrue(rec.passes(found[0], {"person": "Cem Yılmaz", "person_role": "cast"}))
+        card = rec.card(found[0], 0, required_actor="Cem Yılmaz")
+        self.assertEqual("Cem Yılmaz", card["cast"][0])
+        self.assertTrue(any(call.args[0] == "/movie/43/credits" for call in request.call_args_list))
+        self.assertTrue(any(call.args[0] == "/movie/44/credits" for call in request.call_args_list))
+        self.assertIn('"with_people": "100"', output.getvalue())
+        self.assertIn('"person_role": "cast"', output.getvalue())
+
+    def test_collection_exclusion_uses_tmdb_parts_and_keeps_actor_filter(self):
+        movies = [
+            {
+                "id": 671,
+                "title": "Harry Potter and the Philosopher's Stone",
+                "release_date": "2001-11-16",
+                "genre_ids": [12],
+                "overview": "Harry Potter discovers his magical heritage.",
+                "vote_average": 7.9,
+            },
+            {
+                "id": 910,
+                "title": "Beauty and the Beast",
+                "release_date": "2017-03-16",
+                "genre_ids": [10749],
+                "overview": "A young woman finds adventure in a magical castle.",
+                "vote_average": 7.1,
+            },
+        ]
+
+        def tmdb_response(path, **params):
+            if path == "/search/collection":
+                self.assertEqual("harry potter", params["query"])
+                return {"results": [{"id": 1241, "name": "Harry Potter Collection"}]}
+            if path == "/collection/1241":
+                return {"parts": [{"id": 671}, {"id": 672}, {"id": 673}]}
+            if path == "/search/person":
+                self.assertEqual("Emma Watson", params["query"])
+                return {"results": [{"id":  actor_id, "name": "Emma Watson"}]}
+            if path == "/discover/movie":
+                self.assertEqual(str(actor_id), params["with_people"])
+                return {"results": movies, "total_pages": 1}
+            if path == "/movie/910/credits":
+                return {"cast": [{"name": "Emma Watson"}], "crew": []}
+            self.fail(f"Unexpected TMDB path: {path}")
+
+        actor_id = 1235
+        output = io.StringIO()
+        with patch.object(rec, "TMDB_API_KEY", "fake-key"), patch.object(
+            rec, "is_online", return_value=True
+        ), patch.object(
+            rec, "genre_maps", return_value=({"romance": 10749}, {10749: "Romance"})
+        ), patch.object(rec, "tmdb_get", side_effect=tmdb_response) as request:
+            with redirect_stdout(output):
+                found, note = rec.web_pool(
+                    {
+                        "person": "Emma Watson",
+                        "person_role": "cast",
+                        "exclude_collections": ["harry potter"],
+                    },
+                    set(),
+                )
+
+        self.assertEqual("ok", note)
+        self.assertEqual(["movie-910"], [item["id"] for item in found])
+        self.assertEqual(["Emma Watson"], found[0]["cast"].split("|")[:1])
+        self.assertTrue(any(call.args[0] == "/search/collection" for call in request.call_args_list))
+        self.assertTrue(any(call.args[0] == "/collection/1241" for call in request.call_args_list))
+        self.assertFalse(any(call.args[0] == "/movie/671/credits" for call in request.call_args_list))
+        self.assertTrue(any(call.args[0] == "/movie/910/credits" for call in request.call_args_list))
+        self.assertIn('"movie_ids": [671, 672, 673]', output.getvalue())
 
     def test_local_results_survive_web_search_error(self):
         local = candidate("movie-1")

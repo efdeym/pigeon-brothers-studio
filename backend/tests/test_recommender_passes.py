@@ -13,6 +13,7 @@ def load_recommender():
     chromadb = types.ModuleType("chromadb")
     chromadb.PersistentClient = lambda **kwargs: object()
     ollama = types.ModuleType("ollama")
+    ollama.Client = lambda: types.SimpleNamespace(close=lambda: None)
     config = types.ModuleType("config")
     config.CHAT_MODELS = ()
     config.CHROMA_DIR = "unused-test-index"
@@ -76,6 +77,163 @@ class PassesFilterTests(unittest.TestCase):
 
     def test_genre_mismatch_fails(self):
         self.check_passes(False, movie(), {"genres": ["Horror"]})
+
+    def test_arthouse_requires_rating_vote_floor_and_excludes_mainstream_family(self):
+        filters = {"arthouse": True}
+        base = {
+            "rating": 7.6,
+            "vote_count": 120,
+            "popularity": 12,
+            "genres": "Drama",
+        }
+        self.check_passes(True, movie(**base), filters)
+        self.check_passes(False, movie(**{**base, "genres": "Family"}), filters)
+        self.check_passes(False, movie(**{**base, "rating": 6.9}), filters)
+        self.check_passes(False, movie(**{**base, "vote_count": 49}), filters)
+        self.check_passes(False, movie(**{**base, "vote_count": 5001}), filters)
+        self.check_passes(False, movie(**{**base, "popularity": 50.1}), filters)
+
+    def test_arthouse_ranking_boosts_festival_and_auteur_signals(self):
+        festival = movie(
+            id="festival", rating=7.8, popularity=20, vote_count=100,
+            keywords="Cannes Film Festival",
+        )
+        auteur = movie(
+            id="auteur", rating=7.7, popularity=15, vote_count=100,
+            director="Auteur Director",
+        )
+        ordinary = movie(
+            id="ordinary", rating=7.8, popularity=10, vote_count=100,
+        )
+        ordered = sorted(
+            [ordinary, auteur, festival],
+            key=lambda film: rec._arthouse_rank_key(film, {"auteur director"}),
+        )
+        self.assertEqual(["festival", "auteur", "ordinary"], [film["id"] for film in ordered])
+
+    def test_auteur_signal_uses_consistently_high_rated_directors(self):
+        filmography = [
+            movie(
+                id=f"film-{number}",
+                director="Auteur Director",
+                rating=7.8,
+                vote_count=150,
+                popularity=12,
+                genres="Drama",
+            )
+            for number in range(3)
+        ]
+        directors = rec._catalog_auteur_directors(filmography)
+        self.assertIn("auteur director", directors)
+
+    def test_theme_filter_without_genre_filter_does_not_raise(self):
+        self.check_passes(
+            True,
+            movie(keywords="christmas|new year's eve", overview="A holiday story."),
+            {"required_themes": ["yilbasi"]},
+        )
+
+    def test_holiday_theme_matches_overview_or_keywords(self):
+        filters = {"required_themes": ["yilbasi"]}
+        self.check_passes(True, movie(overview="A Christmas Eve gathering."), filters)
+        self.check_passes(True, movie(keywords="new year's eve"), filters)
+        self.check_passes(False, movie(overview="A winter romance."), filters)
+
+    def test_halloween_animation_requires_animation_and_halloween_theme(self):
+        filters = {"genres": ["Animation"], "required_themes": ["halloween"]}
+        self.check_passes(
+            True,
+            movie(genres="Animation", keywords="halloween"),
+            filters,
+        )
+        self.check_passes(
+            False,
+            movie(genres="Horror", keywords="halloween"),
+            filters,
+        )
+        self.check_passes(
+            False,
+            movie(genres="Animation", keywords="christmas"),
+            filters,
+        )
+
+    def test_violence_preference_excludes_higher_certifications_and_gore_content(self):
+        filters = {"max_cert": "PG-13", "exclude_themes": ["gore"]}
+        self.check_passes(
+            True,
+            movie(cert="PG-13", overview="A tense mystery."),
+            filters,
+        )
+        self.check_passes(
+            False,
+            movie(cert="R", overview="A tense mystery."),
+            filters,
+        )
+        self.check_passes(
+            False,
+            movie(cert="PG-13", keywords="violence"),
+            filters,
+        )
+
+    def test_superhero_theme_matches_overview_or_keywords(self):
+        filters = {"required_themes": ["superkahraman"]}
+        self.check_passes(True, movie(overview="A superhero saves the city."), filters)
+        self.check_passes(True, movie(keywords="superhero"), filters)
+        self.check_passes(False, movie(overview="A romantic comedy."), filters)
+
+    def test_all_requested_genres_are_required_for_romantic_comedy(self):
+        filters = {"genres": ["Comedy", "Romance"], "genres_all": True}
+        self.check_passes(True, movie(genres="Comedy|Romance"), filters)
+        self.check_passes(False, movie(genres="Comedy|Drama"), filters)
+
+    def test_tmdb_keyword_match_satisfies_holiday_theme_without_overview_text(self):
+        self.check_passes(
+            True,
+            movie(source="web", overview="A winter story.", _matched_themes=["yilbasi"]),
+            {"required_themes": ["yilbasi"]},
+        )
+
+    def test_cast_filter_rejects_director_only_and_unrelated_actors(self):
+        filters = {"person": "Cem Yılmaz", "person_role": "cast"}
+        self.check_passes(
+            True,
+            movie(cast="Cem Yılmaz|Alex Actor"),
+            filters,
+        )
+        self.check_passes(
+            False,
+            movie(cast="Alex Actor", director="Cem Yılmaz"),
+            filters,
+        )
+        self.check_passes(
+            False,
+            movie(cast="Cem Yılmaz Jr."),
+            filters,
+        )
+
+    def test_web_cast_filter_requires_verified_cast_metadata(self):
+        filters = {"person": "Cem Yılmaz", "person_role": "cast"}
+        self.check_passes(
+            True,
+            movie(source="web", cast="Cem Yılmaz|Alex Actor"),
+            filters,
+        )
+        self.check_passes(
+            False,
+            movie(source="web", cast="Alex Actor"),
+            filters,
+        )
+
+    def test_collection_filter_rejects_all_collection_parts_and_title_fallback(self):
+        filters = {"exclude_collections": ["Harry Potter"]}
+        with patch.object(rec, "_collection_movie_ids", return_value=(671, 672)):
+            self.check_passes(False, movie(tmdb_id=671, title="Harry Potter and the Order"), filters)
+            self.check_passes(False, movie(tmdb_id=800, title="Harry Potter and the Goblet"), filters)
+            self.check_passes(True, movie(tmdb_id=900, title="Emma Watson Film"), filters)
+
+    def test_collection_exclusion_is_a_hard_filter(self):
+        self.assertIn("exclude_collections", rec.HARD)
+        self.assertNotIn("exclude_collections", rec.SOFT)
 
     def test_missing_genre_fails_inclusion_filter(self):
         self.check_passes(False, movie(genres=None), {"genres": ["Comedy"]})
