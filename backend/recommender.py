@@ -99,7 +99,14 @@ THEMES = {
     "iblis": (r"\b(iblis\w*|seytan\w*|demons?|devil)\b", _DEMON),
     "zombi": (r"\b(zombi\w*|zombies?)\b", r"\b(zombi\w*|zombies?)\b"),
     "vampir": (r"\b(vampir\w*|vampires?)\b", r"\bvampir\w*"),
-    "cadi": (r"\b(cadi\w*|witch\w*)\b", r"\b(witch\w*|cadi\w*)"),
+    "cadi": (
+        r"\b(cadi(?!lar\s+bayrami)\w*|witch\w*)\b",
+        r"\b(witch\w*|cadi(?!lar\s+bayrami)\w*)\b",
+    ),
+    "halloween": (
+        r"\b(halloween|cadilar\s+bayrami)\b",
+        r"\b(halloween|cadilar\s+bayrami)\b",
+    ),
     "dogaustu": (r"\b(dogaustu\w*|paranormal|supernatural)\b",
              r"\b(paranormal|supernatural|ghosts?|spirits?|haunt\w*|possess\w*|demons?|exorcis\w*)\b"),
     "yilbasi": (r"\b(yilbasi\w*|christmas|xmas|new\s*year\w*|noel\w*)\b",
@@ -112,13 +119,17 @@ THEMES = {
                    r"\b(friends?|friendship|best friends?|buddy|buddies|pals?)\b"),
     "uzay": (r"\b(uzay\w*|outer\s*space|space|astronaut\w*)\b",
              r"\b(outer space|spaceships?|spacecraft|space station|astronauts?|galax\w+|interstellar|planets?)\b"),
-    "gore": (r"\b(kanli\w*|gore|gory|bloody|splatter)\b",
-             r"\b(gore|gory|bloody|blood|splatter|slasher|massacre|mutilat\w*|brutal\w*)\b"),
+    "gore": (
+        r"\b(kanli\w*|gore|gory|bloody|splatter|violent\w*|violence|graphic)\b",
+        r"\b(gore|gory|bloody|blood|splatter|slasher|massacre|mutilat\w*|brutal\w*|"
+        r"violent\w*|violence|graphic violence)\b",
+    ),
 }
 
 # Tema seçilince embedding sorgusuna eklenecek İngilizce zevk cümlesi
 THEME_TASTE = {
     "yilbasi": "a Christmas holiday story",
+    "halloween": "a Halloween story",
     "superkahraman": "a superhero story",
     "arkadaslik": "a story about friendship",
     "uzay": "a story set in outer space",
@@ -664,6 +675,33 @@ def _superhero_keyword_id() -> str:
     return str(keyword["id"])
 
 
+@lru_cache(maxsize=1)
+def _halloween_keyword_id() -> str:
+    results = tmdb_get("/search/keyword", query="halloween").get("results", [])
+    keyword = next(
+        (item for item in results if _keyword_name(item.get("name", "")) == "halloween"),
+        None,
+    )
+    if not keyword or keyword.get("id") is None:
+        raise RuntimeError("TMDB Halloween keyword not found")
+    return str(keyword["id"])
+
+
+@lru_cache(maxsize=1)
+def _violence_keyword_ids() -> tuple[str, str]:
+    ids = []
+    for query in ("violence", "gore"):
+        results = tmdb_get("/search/keyword", query=query).get("results", [])
+        keyword = next(
+            (item for item in results if _keyword_name(item.get("name", "")) == query),
+            None,
+        )
+        if not keyword or keyword.get("id") is None:
+            raise RuntimeError(f"TMDB violence keyword not found: {query}")
+        ids.append(str(keyword["id"]))
+    return ids[0], ids[1]
+
+
 def embed_docs(texts: list[str]) -> np.ndarray:
     arr = np.asarray(
         _ollama_client.embed(model=EMBED_MODEL, input=[f"search_document: {t}" for t in texts], keep_alive=KEEP_ALIVE)["embeddings"],
@@ -737,8 +775,12 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
             keyword_groups.append(_holiday_keyword_ids())
         if "superkahraman" in required_themes:
             keyword_groups.append((_superhero_keyword_id(),))
+        if "halloween" in required_themes:
+            keyword_groups.append((_halloween_keyword_id(),))
         if keyword_groups:
             p["with_keywords"] = ",".join("|".join(group) for group in keyword_groups)
+        if "gore" in f.get("exclude_themes", []):
+            p["without_keywords"] = "|".join(_violence_keyword_ids())
         print(
             "[FILTERS] TMDB /discover/movie "
             + json.dumps(p, ensure_ascii=False, sort_keys=True),
@@ -826,7 +868,7 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
                     "overview": ov if len(ov) > 40 else "No English synopsis available.",
                     "_emb": ov if len(ov) > 40 else "", "imdb_id": "", "cert": "", "source": "web",
                     "_matched_themes": [
-                        theme for theme in ("yilbasi", "superkahraman")
+                        theme for theme in ("yilbasi", "superkahraman", "halloween")
                         if theme in required_themes
                     ],
                 })

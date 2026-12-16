@@ -333,6 +333,31 @@ class ChatFilterTests(unittest.TestCase):
                 self.assertEqual(["yilbasi"], filters["required_themes"])
                 self.assertNotIn("country", filters)
 
+    def test_halloween_animation_uses_halloween_theme_without_adding_horror(self):
+        for phrase in (
+            "cadılar bayramı temalı animasyon öner",
+            "Halloween animation",
+        ):
+            with self.subTest(phrase=phrase):
+                filters = chat.parse_text(phrase, GENRES)["filters"]
+                self.assertEqual(["Animation"], filters["genres"])
+                self.assertEqual(["halloween"], filters["required_themes"])
+                self.assertNotIn("Horror", filters["genres"])
+                self.assertNotIn("cadi", filters["required_themes"])
+
+    def test_not_too_violent_sets_content_limits_not_series_exclusion(self):
+        result = chat.parse_text("a short thriller, not too violent", GENRES)
+        filters = result["filters"]
+
+        self.assertEqual(["Thriller"], filters["genres"])
+        self.assertEqual(100, filters["max_runtime"])
+        self.assertEqual("PG-13", filters["max_cert"])
+        self.assertEqual(["gore"], filters["exclude_themes"])
+        self.assertNotIn("exclude_collections", filters)
+        result = chat.run("start", "a short thriller, not too violent", "", {}, "English", {}, "normal")
+        self.assertIn("age rating up to PG-13", result["reply"])
+        self.assertIn("no: violence/gore", result["reply"])
+
     def test_user_can_remove_a_previously_required_holiday_theme(self):
         merged = chat.merge(
             {"required_themes": ["yilbasi"]},

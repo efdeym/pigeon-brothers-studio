@@ -38,6 +38,10 @@ class SearchSourceTests(unittest.TestCase):
         self.addCleanup(setattr, rec, "_imdb", self.old_imdb)
         rec._holiday_keyword_ids.cache_clear()
         self.addCleanup(rec._holiday_keyword_ids.cache_clear)
+        rec._halloween_keyword_id.cache_clear()
+        self.addCleanup(rec._halloween_keyword_id.cache_clear)
+        rec._violence_keyword_ids.cache_clear()
+        self.addCleanup(rec._violence_keyword_ids.cache_clear)
         rec._superhero_keyword_id.cache_clear()
         self.addCleanup(rec._superhero_keyword_id.cache_clear)
         rec._resolve_collection_movie_ids.cache_clear()
@@ -255,6 +259,57 @@ class SearchSourceTests(unittest.TestCase):
         self.assertIn('"without_genres": "27,10749"', output.getvalue())
         self.assertIn('"with_keywords": "207317|613"', output.getvalue())
         self.assertNotIn("with_origin_country", output.getvalue())
+
+    def test_halloween_animation_and_violence_limits_reach_tmdb(self):
+        movie = {
+            "id": 43,
+            "title": "Halloween Animation",
+            "release_date": "2022-10-28",
+            "genre_ids": [16],
+            "overview": "An animated Halloween story.",
+            "vote_average": 7.4,
+        }
+
+        def tmdb_response(path, **params):
+            if path == "/search/keyword":
+                names = {
+                    "halloween": (3338, "Halloween"),
+                    "violence": (10937, "violence"),
+                    "gore": (12339, "gore"),
+                }
+                keyword_id, name = names[params["query"]]
+                return {"results": [{"id": keyword_id, "name": name}]}
+            if path == "/discover/movie":
+                return {"results": [movie], "total_pages": 1}
+            self.fail(f"Unexpected TMDB path: {path}")
+
+        with patch.object(rec, "TMDB_API_KEY", "fake-key"), patch.object(
+            rec, "is_online", return_value=True
+        ), patch.object(
+            rec, "genre_maps", return_value=(
+                {"animation": 16, "horror": 27},
+                {16: "Animation", 27: "Horror"},
+            )
+        ), patch.object(rec, "tmdb_get", side_effect=tmdb_response) as request:
+            found, note = rec.web_pool(
+                {
+                    "genres": ["Animation"],
+                    "required_themes": ["halloween"],
+                    "max_cert": "PG-13",
+                    "exclude_themes": ["gore"],
+                },
+                set(),
+            )
+
+        self.assertEqual("ok", note)
+        self.assertEqual(["Animation"], [found[0]["genres"]])
+        self.assertEqual(["halloween"], found[0]["_matched_themes"])
+        discover = next(call for call in request.call_args_list if call.args[0] == "/discover/movie")
+        self.assertEqual("16", discover.kwargs["with_genres"])
+        self.assertEqual("3338", discover.kwargs["with_keywords"])
+        self.assertEqual("10937|12339", discover.kwargs["without_keywords"])
+        self.assertEqual("PG-13", discover.kwargs["certification.lte"])
+        self.assertEqual("US", discover.kwargs["certification_country"])
 
     def test_arthouse_discover_excludes_family_and_sets_rating_vote_limits(self):
         movie = {

@@ -139,6 +139,42 @@ class PassesFilterTests(unittest.TestCase):
         self.check_passes(True, movie(keywords="new year's eve"), filters)
         self.check_passes(False, movie(overview="A winter romance."), filters)
 
+    def test_halloween_animation_requires_animation_and_halloween_theme(self):
+        filters = {"genres": ["Animation"], "required_themes": ["halloween"]}
+        self.check_passes(
+            True,
+            movie(genres="Animation", keywords="halloween"),
+            filters,
+        )
+        self.check_passes(
+            False,
+            movie(genres="Horror", keywords="halloween"),
+            filters,
+        )
+        self.check_passes(
+            False,
+            movie(genres="Animation", keywords="christmas"),
+            filters,
+        )
+
+    def test_violence_preference_excludes_higher_certifications_and_gore_content(self):
+        filters = {"max_cert": "PG-13", "exclude_themes": ["gore"]}
+        self.check_passes(
+            True,
+            movie(cert="PG-13", overview="A tense mystery."),
+            filters,
+        )
+        self.check_passes(
+            False,
+            movie(cert="R", overview="A tense mystery."),
+            filters,
+        )
+        self.check_passes(
+            False,
+            movie(cert="PG-13", keywords="violence"),
+            filters,
+        )
+
     def test_superhero_theme_matches_overview_or_keywords(self):
         filters = {"required_themes": ["superkahraman"]}
         self.check_passes(True, movie(overview="A superhero saves the city."), filters)

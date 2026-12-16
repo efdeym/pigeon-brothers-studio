@@ -121,6 +121,10 @@ MOOD_GENRES = {
 # ---------- rule-based understanding (accent-free words) ----------
 NEG = {"olmasin", "olmayan", "olmadan", "olmaz", "degil", "istemiyorum", "istemem", "sevmem",
        "sevmiyorum", "haric", "disinda", "no", "not", "without", "except", "avoid", "dont"}
+VIOLENCE_AVERSION = re.compile(
+    r"\b(?:not\s+(?:(?:too|very|overly|that)\s+)?(?:violent|violence|gore|gory|graphic|bloody)|"
+    r"not\s+too\s+much\s+violence|less\s+(?:violent|violence|gory|graphic|bloody))\b"
+)
 GENRE_WORDS = {
     "comedy": "Comedy", "komedi": "Comedy", "drama": "Drama", "dram": "Drama", "thriller": "Thriller",
     "gerilim": "Thriller", "bilim kurgu": "Science Fiction", "science fiction": "Science Fiction",
@@ -308,6 +312,12 @@ def _negative_phrases(text: str, people: list[str]) -> list[str]:
             )
         for marker in markers.finditer(clause):
             marker_text = marker.group().replace("’", "'")
+            if marker_text == "not" and re.match(
+                r"\s+(?:(?:too|very|overly|that)\s+(?:much\s+)?)?"
+                r"(?:violent|violence|gore|gory|graphic|bloody)\b",
+                clause[marker.end():],
+            ):
+                continue
             if marker_text in prefix_markers:
                 phrase = clause[marker.end():]
             else:
@@ -448,6 +458,9 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
                 i = len(re.findall(r"[\w+'-]+", clause[: m.start()]))
                 window = clause_tokens[max(0, i - 2): i + len(m.group(0).split()) + 3]
                 (exc_themes if NEG & set(window) else inc_themes).add(key)
+    violence_averse = bool(VIOLENCE_AVERSION.search(n))
+    if violence_averse:
+        exc_themes.add("gore")
     inc_themes -= exc_themes
     if inc_themes:
         f["required_themes"] = sorted(inc_themes)
@@ -476,6 +489,8 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
     caps = []
     age = _age_mentioned(n)
     adult = bool(re.search(r"(18\s*\+|\+\s*18|\byetiskin|\badults?\b)", n))
+    if violence_averse:
+        caps.append("PG-13")
     if age is not None and age < 17:
         caps.append("PG-13" if age >= 12 else "PG")
     if age is not None or adult:
@@ -728,7 +743,12 @@ def describe(new: dict, old: dict, tr: bool, unsupported=None, rating_source=Non
     if ch("exclude_genres"):
         parts.append(f"{_g(new['exclude_genres'], tr)} olmasın" if tr else f"no {_g(new['exclude_genres'], tr)}")
     if ch("exclude_themes"):
-        names = ", ".join(new["exclude_themes"])
+        labels = {
+            "gore": "şiddet/kanlı sahneler" if tr else "violence/gore",
+        }
+        names = ", ".join(
+            labels.get(theme, theme) for theme in new["exclude_themes"]
+        )
         parts.append(f"şunlar olmasın: {names}" if tr else f"no: {names}")
     if ch("exclude_collections"):
         names = ", ".join(new["exclude_collections"])
@@ -742,9 +762,13 @@ def describe(new: dict, old: dict, tr: bool, unsupported=None, rating_source=Non
     if ch("required_themes"):
         names = {
             "yilbasi": "yılbaşı / Noel",
+            "halloween": "Cadılar Bayramı",
+            "gore": "şiddet/kanlı sahneler",
             "superkahraman": "süperkahraman",
         } if tr else {
             "yilbasi": "Christmas / New Year's",
+            "halloween": "Halloween",
+            "gore": "violence/gore",
             "superkahraman": "superhero",
         }
         themes = ", ".join(names.get(theme, theme) for theme in new["required_themes"])
