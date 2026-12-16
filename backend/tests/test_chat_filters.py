@@ -156,6 +156,33 @@ class ChatFilterTests(unittest.TestCase):
         self.assertNotIn("genres", result["filters"])
         self.assertNotIn("country", result["filters"])
 
+    def test_actor_request_excludes_named_series_in_turkish_and_english(self):
+        requests = (
+            "Emma Watson olsun ama Harry Potter olmasın",
+            "Emma Watson filmleri Harry Potter hariç",
+            "Emma Watson filmleri Harry Potter dışında",
+            "Emma Watson olsun Harry Potter istemiyorum",
+            "I want Emma Watson but no Harry Potter",
+            "I want Emma Watson without Harry Potter",
+            "Emma Watson except Harry Potter",
+        )
+        for text in requests:
+            with self.subTest(text=text), patch.object(
+                chat.rec, "people_in_text", return_value=["Emma Watson"]
+            ):
+                filters = chat.parse_text(text, GENRES)["filters"]
+                self.assertEqual(["harry potter"], filters["exclude_collections"])
+                self.assertEqual("Emma Watson", filters["person"])
+                self.assertEqual("cast", filters["person_role"])
+
+    def test_series_extraction_does_not_treat_excluded_genres_as_collections(self):
+        for text in ("No horror", "without comedy", "Drama olmasın", "No comedy anymore"):
+            with self.subTest(text=text):
+                self.assertNotIn(
+                    "exclude_collections",
+                    chat.parse_text(text, GENRES)["filters"],
+                )
+
     def test_turkish_inflected_genres_keep_negation_as_exclusion(self):
         self.assertEqual(
             {"exclude_genres": ["Comedy"]},
@@ -173,6 +200,15 @@ class ChatFilterTests(unittest.TestCase):
             {"exclude_genres": ["Horror"]},
             chat.parse_text("Korkuları istemiyorum.", GENRES)["filters"],
         )
+
+    def test_misspelled_negative_genre_is_excluded_not_treated_as_series(self):
+        filters = chat.parse_text(
+            "romaantik olmasın, komedi olsun", GENRES
+        )["filters"]
+
+        self.assertEqual(["Comedy"], filters["genres"])
+        self.assertEqual(["Romance"], filters["exclude_genres"])
+        self.assertNotIn("exclude_collections", filters)
 
     def test_unrelated_words_do_not_match_turkish_genre_stems(self):
         for phrase in ("Korkuluk ve komedikal anlatım", "Korkunçluk üzerine bir metin"):

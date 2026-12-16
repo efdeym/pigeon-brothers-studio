@@ -36,6 +36,7 @@ class Filters(BaseModel):
     genres: list[str] = []
     exclude_genres: list[str] = []
     exclude_themes: list[str] = []
+    exclude_collections: list[str] = []
     required_themes: list[str] = []
     genres_all: bool = False       # True: seçilen türlerin HEPSİ gerekli
     country: str | None = None
@@ -203,7 +204,7 @@ def recommend(body: RecommendIn):
     filters = {**soft, **locked}
 
     # Preserve all explicitly requested user filters.
-    locked_keys = set(locked) | set(soft)
+    locked_keys = set(locked)
 
     archetype, said = body.archetype, body.said
     lang = body.lang or rec.detect_lang(said or body.text) or "English"
@@ -242,7 +243,6 @@ def recommend(body: RecommendIn):
 
                 soft = chat.merge(soft, explicit_filters)
                 filters = {**soft, **locked}
-                locked_keys.update(explicit_filters)
 
                 query = user_text
             else:
@@ -262,8 +262,20 @@ def recommend(body: RecommendIn):
     exclude = set(body.exclude_ids) | db.excluded_ids()
     excluded_movies_fn = getattr(db, "excluded_movies", None)
     excluded_movies = excluded_movies_fn() if callable(excluded_movies_fn) else []
+    unrecognized_exclusions = []
     try:
         t = time.perf_counter()
+
+        resolved_collections = []
+        for collection_name in filters.get("exclude_collections", []):
+            if rec._collection_movie_ids(collection_name):
+                resolved_collections.append(collection_name)
+            else:
+                unrecognized_exclusions.append(collection_name)
+        if "exclude_collections" in filters:
+            filters["exclude_collections"] = resolved_collections
+            if not resolved_collections:
+                filters.pop("exclude_collections")
 
         gather_args = (
             vec, filters, locked_keys, exclude, body.count,
@@ -290,6 +302,11 @@ def recommend(body: RecommendIn):
         print(f"[PERF] Web used: {used_web}", flush=True)
         print(f"[PERF] Web status: {web_note}", flush=True)
 
+    except rec.CollectionLookupError as err:
+        print(f"[FILTERS] series exclusion lookup failed: {err}", flush=True)
+        raise HTTPException(
+            503, "Seri filtresi doğrulanamadı. Lütfen tekrar deneyin."
+        ) from err
     except Exception as err:  # noqa: BLE001
         raise HTTPException(503, f"Film index not ready: run python ingest.py ({err})") from err
     if not cands:
@@ -298,6 +315,10 @@ def recommend(body: RecommendIn):
                 "code": "THEME_NO_MATCH",
                 "required_themes": filters["required_themes"],
                 "web": web_note,
+                **(
+                    {"unrecognized_exclusions": unrecognized_exclusions}
+                    if unrecognized_exclusions else {}
+                ),
                 "relaxable": [
                     "genres", "min_year", "max_year", "country", "max_cert",
                     "max_runtime", "min_rating", "person",
@@ -308,6 +329,10 @@ def recommend(body: RecommendIn):
             "web": web_note,
             "relaxed": bool(dropped),
             "dropped": dropped,
+            **(
+                {"unrecognized_exclusions": unrecognized_exclusions}
+                if unrecognized_exclusions else {}
+            ),
         })
 
     if body.fast_swap:
@@ -342,13 +367,20 @@ def recommend(body: RecommendIn):
 
         print(f"[PERF] AI selection: {time.perf_counter() - t:.2f}s", flush=True)
 
-    picks = [pick for pick in picks if rec.passes(pick, filters)]
+    effective_filters = dict(filters)
+    for key in dropped:
+        effective_filters.pop(key, None)
+    picks = [pick for pick in picks if rec.passes(pick, effective_filters)]
     if not picks:
         raise HTTPException(404, {
             "code": "NO_MATCH",
             "web": web_note,
             "relaxed": bool(dropped),
             "dropped": dropped,
+            **(
+                {"unrecognized_exclusions": unrecognized_exclusions}
+                if unrecognized_exclusions else {}
+            ),
         })
     intro = rec.intro_for_picks(picks, lang)
 
@@ -359,13 +391,17 @@ def recommend(body: RecommendIn):
         "relaxed": bool(dropped),
         "dropped": dropped,
         "used_web": used_web,
+        **(
+            {"unrecognized_exclusions": unrecognized_exclusions}
+            if unrecognized_exclusions else {}
+        ),
         "query": english,
         "picks": [
             rec.card(
                 p,
                 i,
-                required_actor=filters["person"]
-                if filters.get("person_role") == "cast" else None,
+                required_actor=effective_filters["person"]
+                if effective_filters.get("person_role") == "cast" else None,
             )
             for i, p in enumerate(picks)
         ],

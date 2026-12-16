@@ -263,13 +263,19 @@ class FilterRelaxationTests(unittest.TestCase):
             text="Cem Yılmaz filmleri",
             count=3,
             fast_swap=True,
-            filters=main.Filters(person="Cem Yılmaz", person_role="cast"),
+            filters=main.Filters(
+                person="Cem Yılmaz",
+                person_role="cast",
+                exclude_collections=["Harry Potter"],
+            ),
         )
         matching = candidate("movie-cem", person="Cem Yılmaz")
         matching["title"] = "One Cem Yılmaz Film"
         matching["cast"] = "Cem Yılmaz|Another Actor"
         output = io.StringIO()
-        with redirect_stdout(output):
+        with redirect_stdout(output), patch.object(
+            rec, "_collection_movie_ids", return_value=(999,)
+        ):
             result, gather = self.recommend_with_mocked_pipeline(
                 body, ([matching], [], False, "off")
             )
@@ -277,10 +283,51 @@ class FilterRelaxationTests(unittest.TestCase):
         effective = gather.call_args.args[1]
         self.assertEqual("Cem Yılmaz", effective["person"])
         self.assertEqual("cast", effective["person_role"])
+        self.assertEqual(["Harry Potter"], effective["exclude_collections"])
         self.assertEqual(1, len(result["picks"]))
         self.assertIn("One Cem Yılmaz Film", result["intro"])
         self.assertIn('"person": "Cem Yılmaz"', output.getvalue())
         self.assertIn('"person_role": "cast"', output.getvalue())
+        self.assertIn('"exclude_collections": ["Harry Potter"]', output.getvalue())
+
+    def test_unknown_exclusion_does_not_stop_recommendation(self):
+        body = main.RecommendIn(
+            mode="mood",
+            text="comedy",
+            count=1,
+            filters=main.Filters(
+                genres=["Comedy"],
+                exclude_collections=["unfamiliar phrase"],
+            ),
+        )
+        with patch.object(rec, "_collection_movie_ids", return_value=()):
+            result, gather = self.recommend_with_mocked_pipeline(
+                body, ([candidate("movie-comedy", genres="Comedy")], [], False, "off")
+            )
+
+        self.assertEqual(["unfamiliar phrase"], result["unrecognized_exclusions"])
+        self.assertEqual(["Comedy"], gather.call_args.args[1]["genres"])
+        self.assertNotIn("exclude_collections", gather.call_args.args[1])
+
+    def test_series_lookup_error_is_logged_but_not_exposed(self):
+        body = main.RecommendIn(
+            mode="mood",
+            text="comedy",
+            count=1,
+            filters=main.Filters(exclude_collections=["Harry Potter"]),
+        )
+        with patch.object(rec, "pick_model", return_value="mock-model"), patch.object(
+            rec, "to_english", return_value="comedy"
+        ), patch.object(rec, "embed_query", return_value=[0.0]), patch.object(
+            rec,
+            "_collection_movie_ids",
+            side_effect=rec.CollectionLookupError("private TMDB failure detail"),
+        ):
+            with self.assertRaises(main.HTTPException) as raised:
+                main.recommend(body)
+
+        self.assertEqual(503, raised.exception.status_code)
+        self.assertNotIn("private TMDB failure detail", raised.exception.detail)
 
     def test_empty_candidates_map_to_no_match_api_error(self):
         body = main.RecommendIn(mode="mood", text="test taste", count=1)

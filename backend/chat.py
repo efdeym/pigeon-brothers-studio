@@ -3,6 +3,7 @@ No LLM writes chat text, so nothing can come out as broken Turkish."""
 
 from __future__ import annotations
 
+import difflib
 import re
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
@@ -119,7 +120,7 @@ MOOD_GENRES = {
 
 # ---------- rule-based understanding (accent-free words) ----------
 NEG = {"olmasin", "olmayan", "olmadan", "olmaz", "degil", "istemiyorum", "istemem", "sevmem",
-       "sevmiyorum", "haric", "no", "not", "without", "except", "avoid", "dont"}
+       "sevmiyorum", "haric", "disinda", "no", "not", "without", "except", "avoid", "dont"}
 GENRE_WORDS = {
     "comedy": "Comedy", "komedi": "Comedy", "drama": "Drama", "dram": "Drama", "thriller": "Thriller",
     "gerilim": "Thriller", "bilim kurgu": "Science Fiction", "science fiction": "Science Fiction",
@@ -265,6 +266,100 @@ def _genre_pattern(word: str) -> str:
     return rf"\b{re.escape(word)}{suffix_pattern}\b"
 
 
+def _negative_phrases(text: str, people: list[str]) -> list[str]:
+    clauses = re.split(r"[,;.!?]|\b(?:ama|fakat|ancak|but|however)\b", norm_text(text))
+    markers = re.compile(
+        r"\b(do\s+not|don['’]?t|dont|without|except|exclude\w*|avoid|not|no|"
+        r"olmasin|olmayan|olmadan|olmaz|istemiyorum|istemem|haric|disinda)\b"
+    )
+    prefix_markers = {
+        "do not", "don't", "dont", "without", "except", "exclude", "avoid", "not", "no",
+    }
+    fillers = {
+        "a", "an", "the", "film", "films", "movie", "movies", "filmi", "filmleri",
+        "seri", "series", "franchise", "collection", "saga", "want", "like", "please",
+        "olsun", "olmasin", "olmayan", "olmadan", "olmaz", "istemiyorum", "istemem",
+        "haric", "disinda", "without", "except", "exclude", "avoid", "not", "no",
+        "anymore",
+        "do", "dont", "only", "for", "is", "are",
+    }
+    phrases = set()
+
+    for clause in clauses:
+        for person in people:
+            clause = re.sub(
+                rf"(?<![a-z0-9]){re.escape(norm_text(person))}(?![a-z0-9])",
+                " ",
+                clause,
+            )
+        for marker in markers.finditer(clause):
+            marker_text = marker.group().replace("’", "'")
+            if marker_text in prefix_markers:
+                phrase = clause[marker.end():]
+            else:
+                phrase = clause[:marker.start()]
+            for part in re.split(r"\b(?:or|veya)\b", phrase):
+                words = [
+                    word for word in re.findall(r"[a-z0-9]+", part)
+                    if word not in fillers
+                ]
+                name = " ".join(words).strip()
+                if name:
+                    phrases.add(name)
+
+    return sorted(phrases)
+
+
+def _genres_for_negative_phrase(phrase: str, genre_names: list[str]) -> set[str]:
+    aliases = {
+        norm_text(alias): genre
+        for alias, genre in GENRE_WORDS.items()
+        if genre in genre_names
+    }
+    if phrase in aliases:
+        return {aliases[phrase]}
+    inflected = {
+        genre
+        for alias, genre in GENRE_WORDS.items()
+        if genre in genre_names and re.fullmatch(_genre_pattern(alias), phrase)
+    }
+    if inflected:
+        return inflected
+    matches = difflib.get_close_matches(phrase, list(aliases), n=1, cutoff=0.82)
+    if matches:
+        return {aliases[matches[0]]}
+
+    words = phrase.split()
+    word_genres = []
+    for word in words:
+        if word in aliases:
+            word_genres.append(aliases[word])
+            continue
+        word_match = difflib.get_close_matches(word, list(aliases), n=1, cutoff=0.82)
+        if not word_match:
+            return set()
+        word_genres.append(aliases[word_match[0]])
+    return set(word_genres)
+
+
+def _excluded_collections(
+    text: str, people: list[str], genre_names: list[str]
+) -> list[str]:
+    known_country_phrases = {norm_text(country) for country in COUNTRY_WORDS}
+    excluded = set()
+
+    for name in _negative_phrases(text, people):
+        if _genres_for_negative_phrase(name, genre_names):
+            continue
+        if name in known_country_phrases:
+            continue
+        if any(re.fullmatch(pattern, name) for pattern, _ in rec.THEMES.values()):
+            continue
+        excluded.add(name)
+
+    return sorted(excluded)
+
+
 def parse_text(text: str, genre_names: list[str]) -> dict:
     n = norm_text(text)
     tokens = re.findall(r"[\w+'-]+", n)
@@ -311,6 +406,9 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
             inc |= preferred_genres
             exc |= replaced_genres
             exc -= preferred_genres
+
+    for phrase in _negative_phrases(n, []):
+        exc.update(_genres_for_negative_phrase(phrase, genre_names))
 
     inc -= exc
     if inc:
@@ -498,6 +596,9 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
         f["country"] = country_matches[-1][1]
 
     mentioned_people = rec.people_in_text(text)
+    excluded_collections = _excluded_collections(text, mentioned_people, genre_names)
+    if excluded_collections:
+        f["exclude_collections"] = excluded_collections
     if len(mentioned_people) == 1:
         person = mentioned_people[0]
         role_text = re.sub(
@@ -516,7 +617,8 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
 
     key_slot = {"max_cert": "age", "genres": "genre", "exclude_genres": "genre", "min_year": "era",
                 "max_year": "era", "country": "country", "min_rating": "extra",
-                "required_themes": "extra", "person": "person"}
+                "required_themes": "extra", "person": "person",
+                "exclude_collections": "extra"}
     hits |= {key_slot[k] for k in f if k in key_slot}
     if moods:
         hits.add("mood")
@@ -530,7 +632,7 @@ def merge(base: dict, new: dict) -> dict:
     for k, v in new.items():
         if k == "required_themes":
             out[k] = sorted(set(v))
-        elif k in ("genres", "exclude_genres", "exclude_themes"):
+        elif k in ("genres", "exclude_genres", "exclude_themes", "exclude_collections"):
             out[k] = sorted(set(out.get(k, [])) | set(v))
         else:
             out[k] = v
@@ -603,6 +705,9 @@ def describe(new: dict, old: dict, tr: bool, unsupported=None, rating_source=Non
     if ch("exclude_themes"):
         names = ", ".join(new["exclude_themes"])
         parts.append(f"şunlar olmasın: {names}" if tr else f"no: {names}")
+    if ch("exclude_collections"):
+        names = ", ".join(new["exclude_collections"])
+        parts.append(f"şu seriler olmasın: {names}" if tr else f"exclude the {names} series")
     if ch("required_themes"):
         names = {
             "yilbasi": "yılbaşı / Noel",
@@ -677,7 +782,8 @@ def ui_slots(ui: dict) -> set[str]:
     if ui.get("person"):
         s.add("person")
     if (ui.get("min_rating") or ui.get("max_runtime")
-            or ui.get("exclude_themes") or ui.get("required_themes")):
+            or ui.get("exclude_themes") or ui.get("required_themes")
+            or ui.get("exclude_collections")):
         s.add("extra")
     return s
 

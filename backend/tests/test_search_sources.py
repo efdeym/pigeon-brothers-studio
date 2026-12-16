@@ -40,6 +40,8 @@ class SearchSourceTests(unittest.TestCase):
         self.addCleanup(rec._holiday_keyword_ids.cache_clear)
         rec._superhero_keyword_id.cache_clear()
         self.addCleanup(rec._superhero_keyword_id.cache_clear)
+        rec._resolve_collection_movie_ids.cache_clear()
+        self.addCleanup(rec._resolve_collection_movie_ids.cache_clear)
         rec._imdb = None
 
     def test_sufficient_local_results_skip_web_and_card_as_local(self):
@@ -119,6 +121,24 @@ class SearchSourceTests(unittest.TestCase):
         self.assertEqual("offline", note)
         request.assert_not_called()
 
+    def test_collection_filter_fails_explicitly_without_tmdb(self):
+        with patch.object(rec, "TMDB_API_KEY", ""), patch.object(
+            rec, "is_online", return_value=True
+        ), patch.object(rec, "tmdb_get") as request:
+            with self.assertRaisesRegex(rec.CollectionLookupError, "cannot safely exclude"):
+                rec._collection_movie_ids("Harry Potter")
+        request.assert_not_called()
+
+    def test_unknown_collection_is_logged_and_returns_no_exclusions(self):
+        output = io.StringIO()
+        with patch.object(rec, "TMDB_API_KEY", "fake-key"), patch.object(
+            rec, "is_online", return_value=True
+        ), patch.object(
+            rec, "tmdb_get", return_value={"results": [{"id": 5, "name": "Other Collection"}]}
+        ), redirect_stdout(output):
+            self.assertEqual((), rec._collection_movie_ids("Unknown Series"))
+        self.assertIn("no TMDB collection match", output.getvalue())
+
     def test_invalid_key_request_failure_is_reported_as_web_error(self):
         with patch.object(rec, "TMDB_API_KEY", "invalid-key"), patch.object(
             rec, "is_online", return_value=True
@@ -187,8 +207,8 @@ class SearchSourceTests(unittest.TestCase):
             rec, "is_online", return_value=True
         ), patch.object(
             rec, "genre_maps", return_value=(
-                {"comedy": 35, "romance": 10749},
-                {35: "Comedy", 10749: "Romance"},
+                {"comedy": 35, "romance": 10749, "horror": 27},
+                {35: "Comedy", 10749: "Romance", 27: "Horror"},
             )
         ), patch.object(rec, "tmdb_get", side_effect=tmdb_response) as request:
             with redirect_stdout(output):
@@ -196,6 +216,7 @@ class SearchSourceTests(unittest.TestCase):
                     {
                         "genres": ["Comedy", "Romance"],
                         "genres_all": True,
+                        "exclude_genres": ["Horror", "Romance"],
                         "required_themes": ["yilbasi"],
                     },
                     set(),
@@ -207,9 +228,11 @@ class SearchSourceTests(unittest.TestCase):
         request.assert_any_call("/search/keyword", query="new year's eve")
         discover = next(call for call in request.call_args_list if call.args[0] == "/discover/movie")
         self.assertEqual("35,10749", discover.kwargs["with_genres"])
+        self.assertEqual("27,10749", discover.kwargs["without_genres"])
         self.assertEqual("207317|613", discover.kwargs["with_keywords"])
         self.assertNotIn("with_origin_country", discover.kwargs)
         self.assertIn('"with_genres": "35,10749"', output.getvalue())
+        self.assertIn('"without_genres": "27,10749"', output.getvalue())
         self.assertIn('"with_keywords": "207317|613"', output.getvalue())
         self.assertNotIn("with_origin_country", output.getvalue())
 
@@ -320,6 +343,68 @@ class SearchSourceTests(unittest.TestCase):
         self.assertTrue(any(call.args[0] == "/movie/44/credits" for call in request.call_args_list))
         self.assertIn('"with_people": "100"', output.getvalue())
         self.assertIn('"person_role": "cast"', output.getvalue())
+
+    def test_collection_exclusion_uses_tmdb_parts_and_keeps_actor_filter(self):
+        movies = [
+            {
+                "id": 671,
+                "title": "Harry Potter and the Philosopher's Stone",
+                "release_date": "2001-11-16",
+                "genre_ids": [12],
+                "overview": "Harry Potter discovers his magical heritage.",
+                "vote_average": 7.9,
+            },
+            {
+                "id": 910,
+                "title": "Beauty and the Beast",
+                "release_date": "2017-03-16",
+                "genre_ids": [10749],
+                "overview": "A young woman finds adventure in a magical castle.",
+                "vote_average": 7.1,
+            },
+        ]
+
+        def tmdb_response(path, **params):
+            if path == "/search/collection":
+                self.assertEqual("harry potter", params["query"])
+                return {"results": [{"id": 1241, "name": "Harry Potter Collection"}]}
+            if path == "/collection/1241":
+                return {"parts": [{"id": 671}, {"id": 672}, {"id": 673}]}
+            if path == "/search/person":
+                self.assertEqual("Emma Watson", params["query"])
+                return {"results": [{"id":  actor_id, "name": "Emma Watson"}]}
+            if path == "/discover/movie":
+                self.assertEqual(str(actor_id), params["with_people"])
+                return {"results": movies, "total_pages": 1}
+            if path == "/movie/910/credits":
+                return {"cast": [{"name": "Emma Watson"}], "crew": []}
+            self.fail(f"Unexpected TMDB path: {path}")
+
+        actor_id = 1235
+        output = io.StringIO()
+        with patch.object(rec, "TMDB_API_KEY", "fake-key"), patch.object(
+            rec, "is_online", return_value=True
+        ), patch.object(
+            rec, "genre_maps", return_value=({"romance": 10749}, {10749: "Romance"})
+        ), patch.object(rec, "tmdb_get", side_effect=tmdb_response) as request:
+            with redirect_stdout(output):
+                found, note = rec.web_pool(
+                    {
+                        "person": "Emma Watson",
+                        "person_role": "cast",
+                        "exclude_collections": ["harry potter"],
+                    },
+                    set(),
+                )
+
+        self.assertEqual("ok", note)
+        self.assertEqual(["movie-910"], [item["id"] for item in found])
+        self.assertEqual(["Emma Watson"], found[0]["cast"].split("|")[:1])
+        self.assertTrue(any(call.args[0] == "/search/collection" for call in request.call_args_list))
+        self.assertTrue(any(call.args[0] == "/collection/1241" for call in request.call_args_list))
+        self.assertFalse(any(call.args[0] == "/movie/671/credits" for call in request.call_args_list))
+        self.assertTrue(any(call.args[0] == "/movie/910/credits" for call in request.call_args_list))
+        self.assertIn('"movie_ids": [671, 672, 673]', output.getvalue())
 
     def test_local_results_survive_web_search_error(self):
         local = candidate("movie-1")

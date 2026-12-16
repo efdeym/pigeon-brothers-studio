@@ -140,6 +140,17 @@ class PassesFilterTests(unittest.TestCase):
             filters,
         )
 
+    def test_collection_filter_rejects_all_collection_parts_and_title_fallback(self):
+        filters = {"exclude_collections": ["Harry Potter"]}
+        with patch.object(rec, "_collection_movie_ids", return_value=(671, 672)):
+            self.check_passes(False, movie(tmdb_id=671, title="Harry Potter and the Order"), filters)
+            self.check_passes(False, movie(tmdb_id=800, title="Harry Potter and the Goblet"), filters)
+            self.check_passes(True, movie(tmdb_id=900, title="Emma Watson Film"), filters)
+
+    def test_collection_exclusion_is_a_hard_filter(self):
+        self.assertIn("exclude_collections", rec.HARD)
+        self.assertNotIn("exclude_collections", rec.SOFT)
+
     def test_missing_genre_fails_inclusion_filter(self):
         self.check_passes(False, movie(genres=None), {"genres": ["Comedy"]})
 

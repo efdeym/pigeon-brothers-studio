@@ -75,6 +75,7 @@ function describeFilters(f: Filters, tr: boolean): string {
   if (f.min_rating) parts.push(`${tr ? "TMDB puanı" : "TMDB rating"} ≥ ${f.min_rating}`);
   if (f.genres?.length) parts.push(f.genres.join("/"));
   if (f.exclude_genres?.length) parts.push(`${tr ? "hariç" : "not"} ${f.exclude_genres.join("/")}`);
+  if (f.exclude_collections?.length) parts.push(`${tr ? "hariç seri" : "excluded series"}: ${f.exclude_collections.join("/")}`);
   return parts.join(", ");
 }
 
@@ -296,10 +297,18 @@ const setYears = (a?: number, b?: number) => {
         web?: string;
         relaxed?: boolean;
         dropped?: string[];
+        unrecognized_exclusions?: string[];
         required_themes?: string[];
         relaxable?: string[];
       })
       : null;
+    const unrecognizedExclusions = d?.unrecognized_exclusions ?? [];
+    const exclusionWarning = unrecognizedExclusions.map((phrase) =>
+      tr(
+        `I couldn't recognize "${phrase}" as a genre or series, so I continued with the other filters.`,
+        `"${phrase}" ifadesini tür ya da seri olarak tanıyamadım; diğer filtrelerle devam ettim.`,
+      )
+    ).join("\n");
     if (d?.code === "THEME_NO_MATCH") {
       const themes = (d.required_themes ?? []).map((theme) =>
         theme === "yilbasi" ? tr("Christmas / New Year's", "Yılbaşı / Noel") : theme
@@ -322,7 +331,7 @@ const setYears = (a?: number, b?: number) => {
         text: tr(
           `I couldn't find a film matching the ${theme} theme. Which filter should I relax while keeping the theme? ${options}.`,
           `${theme} temalı uygun film bulamadım. Temayı koruyarak hangi filtreyi gevşetelim? ${options}.`,
-        ),
+        ) + (exclusionWarning ? `\n${exclusionWarning}` : ""),
       };
     }
     if (d?.code === "NO_MATCH") {
@@ -353,6 +362,7 @@ const setYears = (a?: number, b?: number) => {
           fl && tr(`Active filters: ${fl}.`, `Etkin filtreler: ${fl}.`),
           relaxedMessage,
           why,
+          exclusionWarning,
         ].filter(Boolean).join("\n"),
         chips: [
           { id: "ui:clear", label: tr("Clear filters and retry", "Filtreleri temizle ve tekrar dene") },
@@ -474,6 +484,12 @@ const setYears = (a?: number, b?: number) => {
     } else if (data.picks.length < count) {
       note(tr(`Only ${data.picks.length} film(s) match your filters.`, `Filtrelerine uyan sadece ${data.picks.length} film var.`));
     }
+    data.unrecognized_exclusions?.forEach((phrase) => {
+      note(tr(
+        `I couldn't recognize "${phrase}" as a genre or series, so I continued with the other filters.`,
+        `"${phrase}" ifadesini tür ya da seri olarak tanıyamadım; diğer filtrelerle devam ettim.`,
+      ));
+    });
     if (data.used_web) note(tr("I also searched the internet (TMDB) for this.", "Bunun için internette de (TMDB) aradım."));
          push({ kind: "results", data });
 

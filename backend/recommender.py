@@ -45,6 +45,7 @@ HARD = {
     "person",
     "exclude_genres",
     "exclude_themes",
+    "exclude_collections",
     "required_themes",
     "min_rating",
     "max_runtime",
@@ -369,6 +370,100 @@ def web_status() -> str:
     return "ok"
 
 
+class CollectionLookupError(RuntimeError):
+    pass
+
+
+@lru_cache(maxsize=128)
+def _resolve_collection_movie_ids(collection_name: str) -> tuple[int, ...]:
+    query = collection_name.strip()
+
+    print(
+        "[FILTERS] TMDB /search/collection "
+        + json.dumps({"query": query}, ensure_ascii=False, sort_keys=True),
+        flush=True,
+    )
+    try:
+        results = tmdb_get("/search/collection", query=query).get("results", [])
+        normalized_query = norm_text(query)
+        collection = next(
+            (
+                item for item in results
+                if item.get("id") is not None
+                and normalized_query
+                and (
+                    normalized_query in norm_text(item.get("name", ""))
+                    or norm_text(item.get("name", "")) in normalized_query
+                )
+            ),
+            None,
+        )
+        if not collection:
+            print(
+                "[FILTERS] no TMDB collection match "
+                + json.dumps({"query": query}, ensure_ascii=False, sort_keys=True),
+                flush=True,
+            )
+            return ()
+
+        collection_id = int(collection["id"])
+        parts = tmdb_get(f"/collection/{collection_id}").get("parts", [])
+    except requests.RequestException as err:
+        raise CollectionLookupError(
+            f"Could not resolve excluded series {query!r}: {err}"
+        ) from err
+
+    movie_ids = tuple(sorted({
+        int(part["id"])
+        for part in parts
+        if part.get("id") is not None and str(part["id"]).isdigit()
+    }))
+    if not movie_ids:
+        print(
+            "[FILTERS] TMDB collection has no movie parts "
+            + json.dumps({"query": query, "collection_id": collection_id}, ensure_ascii=False, sort_keys=True),
+            flush=True,
+        )
+        return ()
+    print(
+        "[FILTERS] TMDB collection exclusion "
+        + json.dumps(
+            {"query": query, "collection_id": collection_id, "movie_ids": movie_ids},
+            ensure_ascii=False,
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+    return movie_ids
+
+
+def _collection_movie_ids(collection_name: str) -> tuple[int, ...]:
+    query = collection_name.strip()
+    if not query:
+        return ()
+    status = web_status()
+    if status != "ok":
+        raise CollectionLookupError(
+            f"TMDB is {status}; cannot safely exclude series {query!r}"
+        )
+    return _resolve_collection_movie_ids(query)
+
+
+def _collection_title_matches(movie: dict, collection_name: str) -> bool:
+    query = norm_text(collection_name).strip()
+    title = norm_text(str(movie.get("title") or movie.get("_t") or "")).strip()
+    metadata_name = norm_text(str(movie.get("collection_name") or "")).strip()
+    return bool(
+        query
+        and (
+            metadata_name == query
+            or query in metadata_name
+            or title == query
+            or title.startswith(query + " ")
+        )
+    )
+
+
 def tmdb_test() -> tuple[bool, str]:
     if not TMDB_API_KEY:
         return False, "No TMDB key in the backend. Put it in keys.bat and start with run_backend.bat."
@@ -451,6 +546,11 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
         return [], st
     try:
         by_name, by_id = genre_maps()
+        excluded_collection_ids = {
+            movie_id
+            for name in f.get("exclude_collections", [])
+            for movie_id in _collection_movie_ids(name)
+        }
         p: dict = {"sort_by": "vote_count.desc", "include_adult": "false",
                    "vote_count.gte": 10 if f.get("country") else 30}
         if f.get("country"):
@@ -497,6 +597,11 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
                 cid = f"movie-{m['id']}"
                 date = m.get("release_date") or ""
                 if cid in exclude or len(date) < 4:
+                    continue
+                if (
+                    int(m["id"]) in excluded_collection_ids
+                    or any(_collection_title_matches(m, name) for name in f.get("exclude_collections", []))
+                ):
                     continue
                 cast_names = []
                 director_names = []
@@ -725,6 +830,13 @@ def passes(m: dict, f: dict) -> bool:
     web = m.get("source") == "web"
     if m.get("type") == "tv":  # films only
         return False
+    tmdb_id = _finite_number(m.get("tmdb_id"))
+    for collection_name in f.get("exclude_collections", []):
+        if (
+            (tmdb_id is not None and tmdb_id in _collection_movie_ids(collection_name))
+            or _collection_title_matches(m, collection_name)
+        ):
+            return False
     if "max_runtime" in f and f["max_runtime"] is not None:
         runtime = _finite_number(m.get("runtime"))
         max_runtime = _finite_number(f["max_runtime"])
@@ -936,7 +1048,9 @@ def search(
 
 
 def _wants_web(f: dict, local: list, need: int) -> bool:
-    return bool(f.get("country") or f.get("required_themes")) or len(local) < need
+    return bool(
+        f.get("country") or f.get("required_themes") or f.get("exclude_collections")
+    ) or len(local) < need
 
 
 def gather(
@@ -953,6 +1067,8 @@ def gather(
     Returns (candidates, dropped_filters, used_web, web_note)."""
     f, dropped, note = dict(filters), [], ("off" if not use_web else "skipped")
     excluded_movies = excluded_movies or []
+    for collection_name in f.get("exclude_collections", []):
+        _collection_movie_ids(collection_name)
     while True:
         print(
             "[FILTERS] local catalog search "

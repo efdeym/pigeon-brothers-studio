@@ -31,6 +31,7 @@ export interface RecommendResponse {
   relaxed: boolean;
   dropped: string[];
   used_web: boolean;
+  unrecognized_exclusions?: string[];
   query: string;
   picks: Title[];
   ticket: Ticket;
@@ -46,6 +47,7 @@ export interface Filters {
   exclude_genres?: string[];
   required_themes?: string[];
   exclude_themes?: string[];
+  exclude_collections?: string[];
   country?: string;
   person?: string;
   person_role?: "cast" | "director";
