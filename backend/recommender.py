@@ -24,6 +24,8 @@ from config import (
     KEEP_ALIVE, OMDB_API_KEY, POSTER_DIR, TMDB_API_KEY,
 )
 
+TRANSLATION_CACHE_PATH = IMDB_CACHE_PATH.with_name("translations.json")
+
 try:
     from ddgs import DDGS
 except ImportError:  # older package name
@@ -144,14 +146,28 @@ COUNTRY_TR = {
     "US": "ABD", "GB": "İngiltere", "FR": "Fransa", "DE": "Almanya", "IT": "İtalya", "ES": "İspanya",
     "TR": "Türkiye", "JP": "Japonya", "KR": "Güney Kore", "IN": "Hindistan", "CN": "Çin",
     "RU": "Rusya", "BR": "Brezilya", "MX": "Meksika", "CA": "Kanada", "AU": "Avustralya",
-    "SE": "İsveç", "DK": "Danimarka", "IR": "İran", "GR": "Yunanistan", "PL": "Polonya",
+    "AR": "Arjantin", "AT": "Avusturya", "BE": "Belçika", "CH": "İsviçre",
+    "CL": "Şili", "CO": "Kolombiya", "CZ": "Çekya", "EG": "Mısır", "HK": "Hong Kong",
+    "HU": "Macaristan", "ID": "Endonezya", "IE": "İrlanda", "IL": "İsrail",
+    "IR": "İran", "IS": "İzlanda", "GR": "Yunanistan", "NL": "Hollanda",
+    "NO": "Norveç", "NZ": "Yeni Zelanda", "PL": "Polonya", "PT": "Portekiz",
+    "RO": "Romanya", "SE": "İsveç", "TH": "Tayland", "TW": "Tayvan",
+    "UA": "Ukrayna", "ZA": "Güney Afrika", "DK": "Danimarka", "FI": "Finlandiya",
 }
 
 TR_CHARS = re.compile(r"[çğıöşüÇĞİÖŞÜ]")
-TR_WORDS = {"selam", "merhaba", "naber", "istiyorum", "olsun", "evet", "hayır", "hayir", "dizi", "izlemek",
-            "türk", "aile", "komik", "korku", "ben", "bana", "öner", "oner", "ne", "nasıl"}
-EN_WORDS = {"the", "is", "are", "what", "want", "movie", "something", "please", "hello", "hi", "yes",
-            "no", "funny", "scary", "me", "my"}
+TR_WORDS = {
+    "selam", "merhaba", "naber", "istiyorum", "olsun", "evet", "hayır", "hayir",
+    "dizi", "izlemek", "türk", "aile", "komik", "korku", "ben", "bana", "öner",
+    "oner", "ne", "nasıl", "nasil", "romantik", "komedi", "yilbasi", "film",
+    "filmi", "filmler", "bir", "ve", "temali", "guzel", "cok", "icin", "olan",
+}
+EN_WORDS = {
+    "the", "is", "are", "what", "want", "movie", "movies", "film", "films",
+    "something", "please", "hello", "hi", "yes", "no", "funny", "scary", "me",
+    "my", "i", "like", "looking", "for", "romantic", "comedy", "christmas",
+    "new", "year", "recommend", "watch", "with", "and", "a", "to", "do",
+}
 NON_ASCII = re.compile(r"[^\x00-\x7F]")
 EN_STOP = {"the", "and", "with", "that", "this", "for", "you", "your", "because", "who", "his", "her",
            "from", "when", "into", "about", "which", "they", "their", "while", "are", "was", "has", "have"}
@@ -194,6 +210,7 @@ _imdb: dict | None = None
 _has_certs = False
 _online = (0.0, False)
 _genres: tuple[dict, dict] | None = None
+_translations: dict | None = None
 
 
 # ---------- small helpers ----------
@@ -242,7 +259,7 @@ def detect_lang(text: str) -> str | None:
     words = re.findall(r"[a-zçğıöşü]+", text.lower())
     tr = sum(w in TR_WORDS for w in words)
     en = sum(w in EN_WORDS for w in words)
-    return "Turkish" if tr > en else "English" if en else None
+    return "Turkish" if tr > en else "English" if en > tr and en else None
 
 
 def chat_models() -> list[str]:
@@ -277,6 +294,128 @@ def to_english(text: str, model: str, force: bool = False) -> str:
         return out["message"]["content"].strip() or text
     except Exception:  # noqa: BLE001
         return text
+
+
+def _translation_cache() -> dict:
+    global _translations
+    if _translations is None:
+        _translations = _read_json(TRANSLATION_CACHE_PATH)
+    return _translations
+
+
+def _store_translation(key: str, value) -> None:
+    cache = _translation_cache()
+    cache[key] = value
+    try:
+        TRANSLATION_CACHE_PATH.write_text(
+            json.dumps(cache, ensure_ascii=False), encoding="utf-8"
+        )
+    except OSError as err:
+        print(f"[LOCALIZATION] translation cache write failed: {err}", flush=True)
+
+
+def _translate_to_turkish(
+    text: str, model: str, preserve_names: list[str] | None = None
+) -> str:
+    masked = text
+    tokens = []
+    for i, name in enumerate(sorted(set(preserve_names or []), key=len, reverse=True)):
+        if not name.strip():
+            continue
+        token = f"ZXQNAME{i}QXZ"
+        masked, count = re.subn(re.escape(name), token, masked, flags=re.I)
+        if count:
+            tokens.append((token, name))
+    prompt = (
+        "Translate this film text into natural Turkish. Preserve every placeholder "
+        "exactly and do not translate film titles or people's names. Do not add facts. "
+        "Output only the translation.\n\n" + masked
+    )
+    try:
+        response = _ollama_client.chat(
+            model=model,
+            messages=[{"role": "user", "content": prompt}],
+            options={"temperature": 0, "num_predict": 500},
+            keep_alive=KEEP_ALIVE,
+        )
+        translated = response["message"]["content"].strip()
+        if not translated:
+            raise ValueError("Ollama returned an empty Turkish translation")
+        for token, name in tokens:
+            if token.casefold() not in translated.casefold():
+                raise ValueError("Ollama did not preserve a protected name token")
+            translated = re.sub(
+                re.escape(token), lambda _: name, translated, flags=re.I
+            )
+        return translated
+    except Exception as err:  # noqa: BLE001
+        print(f"[LOCALIZATION] Turkish translation failed: {err}", flush=True)
+        raise RuntimeError("Turkish text translation failed") from err
+
+
+def _cached_turkish_translation(
+    film_id: str, kind: str, text: str, model: str, preserve_names: list[str] | None = None
+) -> str:
+    key = f"{film_id}:tr-TR:{kind}"
+    cached = _translation_cache().get(key)
+    if isinstance(cached, str) and cached:
+        return cached
+    translated = _translate_to_turkish(text, model, preserve_names)
+    _store_translation(key, translated)
+    return translated
+
+
+def localize_picks(picks: list[dict], lang: str, model: str) -> list[dict]:
+    if lang != "Turkish":
+        return picks
+
+    localized = []
+    for pick in picks:
+        item = dict(pick)
+        film_id = str(item.get("tmdb_id") or item.get("id") or "")
+        cache_key = f"{film_id}:tr-TR:overview"
+        overview = _translation_cache().get(cache_key)
+        if not isinstance(overview, str) or not overview:
+            turkish_overview = ""
+            tmdb_id = item.get("tmdb_id")
+            if tmdb_id and web_status() == "ok":
+                try:
+                    print(
+                        "[LOCALIZATION] TMDB movie overview "
+                        + json.dumps(
+                            {"movie_id": tmdb_id, "language": "tr-TR"},
+                            ensure_ascii=False,
+                        ),
+                        flush=True,
+                    )
+                    details = tmdb_get(f"/movie/{int(tmdb_id)}", language="tr-TR")
+                    turkish_overview = str(details.get("overview") or "").strip()
+                except Exception as err:  # noqa: BLE001
+                    print(f"[LOCALIZATION] TMDB Turkish overview lookup failed: {err}", flush=True)
+
+            if turkish_overview:
+                overview = turkish_overview
+                _store_translation(cache_key, overview)
+            else:
+                english = str(item.get("overview") or item.get("synopsis") or "").strip()
+                if norm_text(english) == "no english synopsis available":
+                    english = ""
+                if english:
+                    preserve_names = [
+                        str(item.get("title") or ""),
+                        *split(item.get("director")),
+                        *split(item.get("cast")),
+                    ]
+                    overview = _cached_turkish_translation(
+                        film_id, "overview", english, model, preserve_names
+                    )
+                else:
+                    overview = "Türkçe özet bulunamadı."
+
+        item["overview"] = overview
+        item["synopsis"] = first_sentences(overview)
+        localized.append(item)
+    return localized
 
 
 # ---------- index ----------
@@ -785,7 +924,7 @@ def person_role(name: str) -> str | None:
     return None
 
 
-def people_search(q: str, limit: int = 8) -> list[str]:
+def _local_people_search(q: str, limit: int) -> list[str]:
     nq = norm_text(q.strip())
     if not nq:
         return []
@@ -801,7 +940,14 @@ def people_search(q: str, limit: int = 8) -> list[str]:
             continue
         scored.append((rank, -k, name))
     scored.sort()
-    names = [n for _, _, n in scored[:limit]]
+    return [n for _, _, n in scored[:limit]]
+
+
+def people_search(q: str, limit: int = 8) -> list[str]:
+    nq = norm_text(q.strip())
+    if not nq:
+        return []
+    names = _local_people_search(q, limit)
     if len(names) < limit and len(nq) >= 2 and web_status() == "ok":
         try:
             for p in tmdb_get("/search/person", query=q.strip()).get("results", [])[:limit]:
@@ -809,6 +955,33 @@ def people_search(q: str, limit: int = 8) -> list[str]:
                     names.append(p["name"])
         except Exception:  # noqa: BLE001
             pass
+    return names[:limit]
+
+
+def search_person(q: str, limit: int = 8) -> list[str]:
+    """Search TMDB person records first, falling back to local credits."""
+    query = q.strip()
+    if len(norm_text(query)) < 2:
+        return []
+
+    names = []
+    if web_status() == "ok":
+        print(
+            "[FILTERS] TMDB /search/person "
+            + json.dumps({"query": query}, ensure_ascii=False),
+            flush=True,
+        )
+        try:
+            people = tmdb_get("/search/person", query=query).get("results", [])
+            names.extend(p["name"] for p in people[:limit] if p.get("name"))
+        except Exception as err:  # noqa: BLE001
+            print(f"[FILTERS] TMDB person search failed: {err}", flush=True)
+
+    if names:
+        return names[:limit]
+    for name in _local_people_search(query, limit):
+        if name not in names:
+            names.append(name)
     return names[:limit]
 
 
@@ -1489,7 +1662,9 @@ def imdb_rating(imdb_id: str) -> float | None:
     return rating or None
 
 
-def card(p: dict, i: int, required_actor: str | None = None) -> dict:
+def card(
+    p: dict, i: int, required_actor: str | None = None, lang: str = "English"
+) -> dict:
     imdb_id = p.get("imdb_id", "")
     cast = split(p.get("cast"))
     if required_actor:
@@ -1503,10 +1678,19 @@ def card(p: dict, i: int, required_actor: str | None = None) -> dict:
         cast = [matched_actor] + [
             person for person in cast if norm_text(person) != normalized_actor
         ]
+    countries = split(p.get("countries"))
+    if countries:
+        countries = [
+            COUNTRY_TR.get(code, code) if lang == "Turkish" else country_name(code)
+            for code in countries
+        ]
+    else:
+        countries = split(p.get("country_names"))
     return {
         "id": p["id"], "tmdb_id": p.get("tmdb_id", 0), "title": p["title"], "year": p["year"],
         "rating": p.get("rating", 0), "runtime": p.get("runtime", 0),
-        "genres": split(p.get("genres")), "countries": split(p.get("country_names")),
+        "genres": [_genre_label(genre, lang) for genre in split(p.get("genres"))],
+        "countries": countries,
         "cert": p.get("cert", ""),
         "director": ", ".join(split(p.get("director"))), "cast": cast[:4],
         "imdb_id": imdb_id, "imdb_rating": (_imdb_cache().get(imdb_id) or None) if imdb_id else None,
@@ -1528,8 +1712,21 @@ def cards_from_entries(entries: list[dict]) -> list[dict]:
     return out
 
 
-# ---------- web summary (always English: the sources are English) ----------
-def buzz(title: str, year: int, model: str) -> dict:
+# ---------- web summary ----------
+def buzz(
+    title: str,
+    year: int,
+    model: str,
+    lang: str = "English",
+    tmdb_id: int = 0,
+    people: list[str] | None = None,
+) -> dict:
+    film_id = str(tmdb_id or f"{title}:{year}")
+    result_key = f"{film_id}:tr-TR:buzz"
+    if lang == "Turkish":
+        cached = _translation_cache().get(result_key)
+        if isinstance(cached, dict):
+            return cached
     if DDGS is None:
         raise RuntimeError("the 'ddgs' package is not installed (pip install ddgs)")
     hits = list(DDGS().text(f"{title} {year} film reviews", max_results=6) or [])
@@ -1541,7 +1738,33 @@ def buzz(title: str, year: int, model: str) -> dict:
               f"find opinions. No spoilers.\n\n{snippets}")
     out = _ollama_client.chat(model=model, messages=[{"role": "user", "content": prompt}],
                       options={"temperature": 0.2, "num_predict": 250}, keep_alive=KEEP_ALIVE)
-    return {
-        "summary": out["message"]["content"].strip(),
-        "sources": [{"title": h.get("title", ""), "href": h.get("href", "")} for h in hits[:3]],
+    summary = out["message"]["content"].strip()
+    sources = [
+        {"title": h.get("title", ""), "href": h.get("href", "")}
+        for h in hits[:3]
+    ]
+    if lang == "Turkish":
+        preserve_names = [title, *(people or [])]
+        summary = _cached_turkish_translation(
+            film_id, "buzz-summary", summary, model, preserve_names
+        )
+        sources = [
+            {
+                **source,
+                "title": _cached_turkish_translation(
+                    film_id,
+                    f"buzz-source-{i}",
+                    source["title"],
+                    model,
+                    preserve_names,
+                ) if source["title"] else "",
+            }
+            for i, source in enumerate(sources)
+        ]
+    result = {
+        "summary": summary,
+        "sources": sources,
     }
+    if lang == "Turkish":
+        _store_translation(result_key, result)
+    return result

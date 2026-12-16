@@ -44,6 +44,26 @@ class SearchSourceTests(unittest.TestCase):
         self.addCleanup(rec._resolve_collection_movie_ids.cache_clear)
         rec._imdb = None
 
+    def test_language_detection_handles_ascii_turkish_and_english_requests(self):
+        self.assertEqual("Turkish", rec.detect_lang("romantik komedi"))
+        self.assertEqual("English", rec.detect_lang("I want a romantic comedy"))
+
+    def test_explicit_person_lookup_queries_tmdb_search_person(self):
+        output = io.StringIO()
+
+        def tmdb_response(path, **params):
+            self.assertEqual("/search/person", path)
+            self.assertEqual("Emma Watsn", params["query"])
+            return {"results": [{"id": 1, "name": "Emma Watson"}]}
+
+        with redirect_stdout(output), patch.object(
+            rec, "web_status", return_value="ok"
+        ), patch.object(rec, "tmdb_get", side_effect=tmdb_response):
+            names = rec.search_person("Emma Watsn", 8)
+
+        self.assertEqual(["Emma Watson"], names)
+        self.assertIn('TMDB /search/person {"query": "Emma Watsn"}', output.getvalue())
+
     def test_sufficient_local_results_skip_web_and_card_as_local(self):
         local = [candidate("movie-1"), candidate("movie-2", score=0.8)]
         with patch.object(rec, "search", return_value=local), patch.object(

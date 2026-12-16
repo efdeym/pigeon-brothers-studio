@@ -202,12 +202,17 @@ class FilterRelaxationTests(unittest.TestCase):
             rec, "gather", return_value=gather_result
         ) as gather, patch.object(
             rec, "choose", return_value=("Intro", chosen)
-        ), patch.object(
-            rec, "card", side_effect=lambda item, _i, required_actor=None: {
+        ) as choose, patch.object(
+            rec, "localize_picks", side_effect=lambda picks, _lang, _model: picks
+        ) as localize, patch.object(
+            rec, "card", side_effect=lambda item, _i, required_actor=None, lang="English": {
                 "id": item["id"],
                 "source": item.get("source", "local"),
             },
-        ):
+        ) as card:
+            self.last_choose = choose
+            self.last_localize = localize
+            self.last_card = card
             result = main.recommend(body)
         return result, gather
 
@@ -227,6 +232,38 @@ class FilterRelaxationTests(unittest.TestCase):
         )
         self.assertFalse(result["relaxed"])
         self.assertEqual([], result["dropped"])
+
+    def test_latest_user_language_controls_display_not_search_filters(self):
+        body = main.RecommendIn(
+            mode="mood",
+            text="romantic comedy",
+            said="romantik komedi",
+            lang="English",
+            count=1,
+        )
+        _, gather = self.recommend_with_mocked_pipeline(
+            body, ([candidate("movie-1")], [], False, "off")
+        )
+
+        self.assertEqual("Turkish", self.last_choose.call_args.args[4])
+        self.assertEqual("Turkish", self.last_localize.call_args.args[1])
+        self.assertEqual("Turkish", self.last_card.call_args.kwargs["lang"])
+        self.assertEqual({}, gather.call_args.args[1])
+        self.assertNotIn("country", gather.call_args.args[1])
+        self.assertNotIn("original_language", gather.call_args.args[1])
+
+    def test_old_turkish_transcript_does_not_override_undetected_new_message(self):
+        body = main.RecommendIn(
+            mode="mood",
+            text="adventure",
+            said="romantik komedi ; adventure",
+            count=1,
+        )
+        self.recommend_with_mocked_pipeline(
+            body, ([candidate("movie-1")], [], False, "off")
+        )
+
+        self.assertEqual("English", self.last_choose.call_args.args[4])
 
     def test_panel_locked_filters_override_chat_values_and_remain_locked(self):
         body = main.RecommendIn(
@@ -256,6 +293,32 @@ class FilterRelaxationTests(unittest.TestCase):
         self.assertEqual("PG-13", effective_filters["max_cert"])
         self.assertTrue({"genres", "country", "max_cert"}.issubset(locked_keys))
         self.assertEqual([], result["dropped"])
+
+    def test_chat_requested_filters_are_locked_from_automatic_relaxation(self):
+        body = main.RecommendIn(
+            mode="mood",
+            text="romantic comedy, Christmas, Emma Watson",
+            count=1,
+            filters=main.Filters(
+                genres=["Comedy", "Romance"],
+                country="US",
+                required_themes=["yilbasi"],
+                person="Emma Watson",
+                person_role="cast",
+            ),
+        )
+        matching = candidate("movie-1", genres="Comedy|Romance", country="US", person="Emma Watson")
+        matching["cast"] = "Emma Watson"
+        matching["_matched_themes"] = ["yilbasi"]
+        _, gather = self.recommend_with_mocked_pipeline(
+            body, ([matching], [], False, "off")
+        )
+
+        locked_keys = gather.call_args.args[2]
+        self.assertTrue(
+            {"genres", "country", "required_themes", "person", "person_role"}
+            .issubset(locked_keys)
+        )
 
     def test_fast_swap_keeps_actor_filter_and_returns_only_available_matches(self):
         body = main.RecommendIn(

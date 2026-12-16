@@ -797,7 +797,7 @@ def conflict_note(filters: dict, tr: bool) -> str:
 def new_state(flow: str) -> dict:
     return {"flow": flow, "slot": "", "asked": [], "filters": {}, "moods": [], "said": [],
             "archetype": "", "seen": [], "skipped": [], "loved_matched": False,
-            "unsupported": [], "rating_source": None}
+            "unsupported": [], "rating_source": None, "intent_checked": False}
 
 
 def ui_slots(ui: dict) -> set[str]:
@@ -823,6 +823,72 @@ def chips_for(slot: str, tr: bool) -> list[dict]:
     out = [{"id": c[0], "label": c[2] if tr else c[1]} for c in CHIPS.get(slot, [])]
     s = SKIP.get(slot, SKIP["_"])
     return out + [{"id": "skip", "label": s[1] if tr else s[0]}]
+
+
+def _person_request(text: str) -> tuple[str, str | None] | None:
+    n = norm_text(text).strip()
+    patterns = [
+        (r"(?P<name>.+?)\s+(?:oynadigi|rol\s+aldigi)(?:\s+filmler\w*)?", "cast"),
+        (r"(?P<name>.+?)\s+(?:yonettigi|directed)(?:\s+filmler\w*)?", "director"),
+        (r"(?:movies?|films?)\s+(?:starring|with)\s+(?P<name>.+)$", "cast"),
+        (r"(?P<name>.+?)['’](?:s|in|nin|nun)\s+filmleri?\b", None),
+        (r"(?P<name>.+?)\s+filmleri?\s*[.!?]*$", None),
+        (r"(?P<name>.+?)(?:['’]s)?\s+(?:movies?|films?)\s*$", None),
+    ]
+    match = next(
+        ((found, role) for pattern, role in patterns
+         if (found := re.search(pattern, n))),
+        None,
+    )
+    if not match:
+        return None
+
+    name, role = match[0].group("name"), match[1]
+    name = name.rsplit(",", 1)[-1]
+    name = re.sub(r"['’](?:s|in|nin|nun)$", "", name)
+    name = re.sub(
+        r"^(?:(?:bana|ben|i\s+want(?:\s+to\s+(?:see|watch))?|"
+        r"im\s+looking\s+for|looking\s+for|show\s+me|find|please|"
+        r"actor|actress|oyuncu)\s+)+",
+        "",
+        name,
+    ).strip(" \t\r\n'’.,!?")
+    for word in sorted(GENRE_WORDS, key=len, reverse=True):
+        name = re.sub(_genre_pattern(word), " ", name)
+    for word in COUNTRY_WORDS:
+        name = re.sub(rf"\b{re.escape(word)}\b", " ", name)
+    name = re.sub(r"^(?:(?:and|ve|with|ile|starring|featuring)\s+)+", "", name)
+    name = re.sub(r"\s+", " ", name).strip()
+    if role is None:
+        words = name.split()
+        if (
+            len(words) < 2
+            or len(words) > 4
+            or any(word.isdigit() or word in {
+                "after", "before", "cikan", "from", "sonra", "once",
+                "yil", "yildan", "yilindan",
+            } for word in words)
+        ):
+            return None
+    return (name, role) if name else None
+
+
+def _resolve_person(query: str) -> tuple[str | None, str | None]:
+    candidates = rec.search_person(query, 8)
+    normalized_query = norm_text(query).strip()
+    exact = next((name for name in candidates if norm_text(name) == normalized_query), None)
+    if exact:
+        return exact, None
+
+    partial = [name for name in candidates if normalized_query in norm_text(name)]
+    if len(partial) == 1:
+        return partial[0], None
+
+    candidate_keys = {norm_text(name): name for name in candidates}
+    close = difflib.get_close_matches(
+        normalized_query, list(candidate_keys), n=1, cutoff=0.76
+    )
+    return (None, candidate_keys[close[0]]) if close else (None, None)
 
 
 def _add_mood(st: dict, mood_id: str) -> None:
@@ -921,6 +987,9 @@ def absorb(st: dict, text: str, chip_id: str, genres: list[str], refine: bool) -
         parsed = parse_text(text, genres)
         st["unsupported"] = parsed["unsupported"]
         st["rating_source"] = parsed["rating_source"]
+        person_request = _person_request(text)
+        if not person_request and slot == "person" and not refine and len(text) >= 3:
+            person_request = (text, None)
         if slot == "loved" and not refine:
             hit = next((t for t in rec.titles_search(text, 3)
                         if norm_text(t["title"]) == n or norm_text(t["title"]).startswith(n)), None)
@@ -952,13 +1021,27 @@ def absorb(st: dict, text: str, chip_id: str, genres: list[str], refine: bool) -
             for k in parsed["clear"]:
                 st["filters"].pop(k, None)
             constrained = bool(parsed["filters"] or parsed["clear"] or parsed["invalid"] or parsed["unsupported"])
-            if slot == "person" and not refine and len(text) >= 3 and not constrained:
-                person = _match_person(text)
+            person_pending = False
+            if person_request:
+                query, role = person_request
+                person, suggestion = _resolve_person(query)
+                parsed["filters"].pop("person", None)
+                parsed["filters"].pop("person_role", None)
                 if person:
-                    st["filters"]["person"] = person
-                    st["filters"]["person_role"] = rec.person_role(person) or "cast"
-                    found = True
-            elif slot == "age" and not refine and "min_rating" not in parsed["filters"]:
+                    parsed["filters"]["person"] = person
+                    parsed["filters"]["person_role"] = (
+                        role or rec.person_role(person) or "cast"
+                    )
+                else:
+                    st["pending_person"] = {
+                        "kind": "confirm" if suggestion else "not_found",
+                        "query": query,
+                        "suggestion": suggestion,
+                        "role": role or "cast",
+                        "refine": refine,
+                    }
+                    person_pending = True
+            if slot == "age" and not refine and "min_rating" not in parsed["filters"]:
                 a = _age_from(n)
                 if a is not None:
                     if a < 17:
@@ -994,7 +1077,7 @@ def absorb(st: dict, text: str, chip_id: str, genres: list[str], refine: bool) -
                 if taste not in st["moods"]:
                     st["moods"].append(taste)
 
-            mood_text = _strip_viewing_context(text)
+            mood_text = "" if person_pending else _strip_viewing_context(text)
             if parsed["filters"].get("exclude_genres"):
                 # Do not embed rejected genres as positive preferences.
                 mood_text = ""
@@ -1054,6 +1137,150 @@ def respond(st: dict, tr: bool, ready: bool, ack: str, ui: dict, chips: list | N
     }
 
 
+def _person_prompt(st: dict, tr: bool, ui: dict, retry: bool = False) -> dict:
+    pending = st["pending_person"]
+    role = "yönetmen" if pending["role"] == "director" else "oyuncu"
+    if pending["kind"] == "confirm":
+        name = pending["suggestion"]
+        reply = f"{name} mı demek istedin?" if tr else f"Did you mean {name}?"
+        chips = [
+            {"id": "person:confirm", "label": "Evet" if tr else "Yes"},
+            {"id": "person:retry", "label": "Başka isim" if tr else "Another name"},
+        ]
+    elif retry:
+        reply = (
+            f"Başka bir {role} adı yaz." if tr
+            else f"Type another {role} name."
+        )
+        chips = [{"id": "person:skip", "label": "Geç" if tr else "Skip"}]
+    else:
+        query = pending["query"]
+        reply = (
+            f"'{query}' adında bir {role} bulamadım, yazımı kontrol eder misin? Yeni bir isim yaz."
+            if tr else
+            f"I couldn't find a {role} named '{query}'. Could you check the spelling and try another name?"
+        )
+        chips = [{"id": "person:skip", "label": "Geç" if tr else "Skip"}]
+    return respond(st, tr, False, "", ui, chips=chips, reply=reply)
+
+
+def _handle_pending_person(
+    st: dict, text: str, chip_id: str, tr: bool, ui: dict
+) -> dict | None:
+    pending = st.get("pending_person")
+    if not pending or not (text or chip_id):
+        return None
+
+    normalized = norm_text(text).strip()
+    yes = normalized in {"evet", "dogru", "aynen", "yes", "yeah", "correct"}
+    no = normalized in {"hayir", "degil", "no", "nope"}
+    if chip_id == "person:skip":
+        st.pop("pending_person", None)
+        _mark_skipped(st, "person")
+        return respond(st, tr, False, "", ui)
+    if pending["kind"] == "confirm" and (chip_id == "person:confirm" or yes):
+        person = pending["suggestion"]
+        st["filters"]["person"] = person
+        st["filters"]["person_role"] = pending["role"]
+        st.pop("pending_person", None)
+        st["said"].append(person)
+        if "person" not in st["asked"]:
+            st["asked"].append("person")
+        return respond(st, tr, pending["refine"], "", ui)
+    if pending["kind"] == "confirm" and (chip_id == "person:retry" or no):
+        pending.update({"kind": "not_found", "query": "", "suggestion": None})
+        return _person_prompt(st, tr, ui, retry=True)
+
+    request = _person_request(text) if text else None
+    query, role = request if request else (text, pending["role"])
+    person, suggestion = _resolve_person(query)
+    if person:
+        st["filters"]["person"] = person
+        st["filters"]["person_role"] = role or pending["role"]
+        st.pop("pending_person", None)
+        st["said"].append(person)
+        if "person" not in st["asked"]:
+            st["asked"].append("person")
+        return respond(st, tr, pending["refine"], "", ui)
+
+    pending.update({
+        "kind": "confirm" if suggestion else "not_found",
+        "query": query,
+        "suggestion": suggestion,
+        "role": role or pending["role"],
+    })
+    return _person_prompt(st, tr, ui)
+
+
+def _is_greeting(text: str) -> bool:
+    normalized = norm_text(text).strip()
+    normalized = re.sub(r"[,.!?]+", " ", normalized)
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    return bool(re.fullmatch(
+        r"(?:selam(?:un aleykum)?|merhaba|hey|hi|hello|naber|ne haber|"
+        r"nasilsin|nasil gidiyor|naptin|ne yapiyorsun|what'?s up|"
+        r"how are you|how'?s it going|good morning|good evening)"
+        r"(?:\s+[\w]+){0,3}",
+        normalized,
+    ))
+
+
+def _first_message_intent(
+    text: str, genres: list[str], slot: str, has_ui_filters: bool
+) -> str:
+    normalized = norm_text(text)
+    if re.search(
+        r"\b(films?|movies?|diziler?|series|tv\s+shows?|watch|watching|"
+        r"izle\w*|oner\w*|tavsiye|recommend\w*)\b",
+        normalized,
+    ) or _person_request(text):
+        return "film"
+    if _is_greeting(text):
+        return "greeting"
+    if _is_skip(text) or slot in {"loved", "why"}:
+        return "film"
+
+    parsed = parse_text(text, genres)
+    is_question = "?" in text or bool(re.search(
+        r"\b(what|who|why|where|when|how|ne|kim|neden|niye|neresi|nerede|nasil)\b",
+        normalized,
+    ))
+    movie_filters = {
+        "genres", "exclude_genres", "required_themes", "exclude_themes",
+        "exclude_collections", "arthouse", "person", "max_cert", "min_year",
+        "max_year", "min_rating", "max_runtime",
+    }
+    if (
+        movie_filters.intersection(parsed["filters"])
+        or parsed["moods"]
+        or parsed["unsupported"]
+        or {"age", "era", "extra", "genre", "mood", "person"}.intersection(parsed["hits"])
+        or (
+            parsed["filters"].get("country")
+            and (slot == "country" or has_ui_filters)
+            and not is_question
+        )
+    ):
+        return "film"
+    return "off_topic"
+
+
+def _intent_reply(intent: str, tr: bool, text: str) -> str:
+    if intent == "greeting":
+        if tr:
+            if re.search(r"\b(naptin|naber|ne haber|nasilsin)\b", norm_text(text)):
+                return "İyiyim, teşekkürler! Sen ne izlemek istersin?"
+            return "Selam! Ne izlemek istersin?"
+        if re.search(r"\b(what'?s up|how are you|how'?s it going)\b", norm_text(text)):
+            return "I'm good, thanks! What would you like to watch?"
+        return "Hi! What would you like to watch?"
+    return (
+        "Ben yalnızca film ve dizi konusunda yardımcı olabiliyorum. Ne izlemek istersin?"
+        if tr else
+        "I can only help with movie and TV recommendations. What would you like to watch?"
+    )
+
+
 def run(action: str, text: str, chip_id: str, state: dict, lang: str, ui: dict, flow: str) -> dict:
     tr = lang == "Turkish"
     i = 1 if tr else 0
@@ -1066,10 +1293,39 @@ def run(action: str, text: str, chip_id: str, state: dict, lang: str, ui: dict, 
     text = (text or "").strip()
     if action == "pick":
         return respond(st, tr, True, "", ui)
+    pending_result = _handle_pending_person(st, text, chip_id, tr, ui)
+    if pending_result:
+        return pending_result
+    first_message = (
+        not st.get("intent_checked")
+        and not st.get("asked")
+        and not st.get("said")
+        and not st.get("moods")
+    )
+    if first_message and text and not chip_id:
+        intent = _first_message_intent(
+            text, genres, st.get("slot", ""), bool(ui)
+        )
+        if intent != "film":
+            st["slot"] = ""
+            return respond(
+                st,
+                tr,
+                False,
+                "",
+                ui,
+                chips=[],
+                reply=_intent_reply(intent, tr, text),
+            )
+        st["intent_checked"] = True
+    elif first_message and chip_id:
+        st["intent_checked"] = True
 
     before = {k: (list(v) if isinstance(v, list) else v) for k, v in st["filters"].items()}
     slot_before = st["slot"]
     found = absorb(st, text, chip_id, genres, refine=(action == "refine")) if (text or chip_id) else True
+    if st.get("pending_person"):
+        return _person_prompt(st, tr, ui)
     ack = describe(st["filters"], before, tr, st.get("unsupported"), st.get("rating_source")) if (text and not chip_id) else ""
 
     note = conflict_note(st["filters"], tr)

@@ -14,7 +14,7 @@ class TestPersonPreference(unittest.TestCase):
     def apply_text(self, text, people=None):
         with patch.object(
             chat.rec,
-            "people_search",
+            "search_person",
             return_value=people or []
         ), patch.object(
             chat.rec,
@@ -44,14 +44,73 @@ class TestPersonPreference(unittest.TestCase):
         )
 
     def test_actor_in_first_message_becomes_a_cast_filter(self):
-        state = chat.new_state("normal")
-        with patch.object(chat.rec, "people_in_text", return_value=["Cem Yılmaz"]), patch.object(
-            chat.rec, "person_role", return_value="cast"
-        ):
-            chat.absorb(state, "Cem Yılmaz filmleri", "", self.genres, refine=False)
+        for phrase in ("Cem Yılmaz'ın filmleri", "Cem Yılmaz oynadığı filmleri seviyorum"):
+            with self.subTest(phrase=phrase):
+                state = chat.new_state("normal")
+                with patch.object(chat.rec, "search_person", return_value=["Cem Yılmaz"]):
+                    chat.absorb(state, phrase, "", self.genres, refine=False)
 
-        self.assertEqual("Cem Yılmaz", state["filters"]["person"])
-        self.assertEqual("cast", state["filters"]["person_role"])
+                self.assertEqual("Cem Yılmaz", state["filters"]["person"])
+                self.assertEqual("cast", state["filters"]["person_role"])
+
+    def test_explicit_actor_request_searches_tmdb_query_and_holds_recommendation(self):
+        state = chat.new_state("normal")
+        with patch.object(chat.rec, "facets", return_value={"genres": self.genres}), patch.object(
+            chat.rec, "search_person", return_value=[]
+        ) as search_person:
+            result = chat.run(
+                "start",
+                "Romantik komedi, yılbaşı temalı, ABD, asdfgh qwerty oynadığı filmler",
+                "",
+                state,
+                "Turkish",
+                {},
+                "normal",
+            )
+
+        search_person.assert_called_once_with("asdfgh qwerty", 8)
+        self.assertFalse(result["ready"])
+        self.assertIn("asdfgh qwerty", result["reply"])
+        self.assertEqual(["Comedy", "Romance"], result["filters"]["genres"])
+        self.assertEqual("US", result["filters"]["country"])
+        self.assertEqual(["yilbasi"], result["filters"]["required_themes"])
+        self.assertNotIn("person", result["filters"])
+
+    def test_close_actor_name_requires_confirmation_before_filtering(self):
+        state = chat.new_state("normal")
+        with patch.object(chat.rec, "facets", return_value={"genres": self.genres}), patch.object(
+            chat.rec, "search_person", return_value=["Emma Watson"]
+        ):
+            prompt = chat.run(
+                "start", "emma watsn filmleri", "", state, "Turkish", {}, "normal"
+            )
+            accepted = chat.run(
+                "answer", "", "person:confirm", prompt["state"], "Turkish", {}, "normal"
+            )
+
+        self.assertFalse(prompt["ready"])
+        self.assertIn("Emma Watson mı demek istedin?", prompt["reply"])
+        self.assertEqual("Emma Watson", accepted["filters"]["person"])
+        self.assertEqual("cast", accepted["filters"]["person_role"])
+
+    def test_explicit_director_request_keeps_director_role(self):
+        state = chat.new_state("normal")
+        with patch.object(chat.rec, "facets", return_value={"genres": self.genres}), patch.object(
+            chat.rec, "search_person", return_value=["Christopher Nolan"]
+        ):
+            result = chat.run(
+                "refine",
+                "Christopher Nolan'ın yönettiği filmler",
+                "",
+                state,
+                "Turkish",
+                {},
+                "normal",
+            )
+
+        self.assertTrue(result["ready"])
+        self.assertEqual("Christopher Nolan", result["filters"]["person"])
+        self.assertEqual("director", result["filters"]["person_role"])
 
     def test_valid_director(self):
         self.apply_text(

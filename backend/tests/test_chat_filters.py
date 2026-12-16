@@ -145,7 +145,7 @@ class ChatFilterTests(unittest.TestCase):
         self.assertEqual("US", previous["filters"]["country"])
 
         fresh = chat.new_state("normal")
-        with patch.object(chat.rec, "people_in_text", return_value=["Cem Yılmaz"]):
+        with patch.object(chat.rec, "search_person", return_value=["Cem Yılmaz"]):
             result = chat.run(
                 "refine", "Cem Yılmaz filmleri", "", fresh,
                 "Turkish", {}, "normal",
@@ -369,13 +369,13 @@ class ChatFilterTests(unittest.TestCase):
                 )
 
     def test_actor_input_becomes_person_filter(self):
-        with patch.object(chat.rec, "people_search", return_value=["Meryl Streep"]):
+        with patch.object(chat.rec, "search_person", return_value=["Meryl Streep"]):
             state, found = self.absorb("person", "Meryl Streep")
         self.assertTrue(found)
         self.assertEqual("Meryl Streep", state["filters"]["person"])
 
     def test_director_input_becomes_person_filter(self):
-        with patch.object(chat.rec, "people_search", return_value=["Christopher Nolan"]):
+        with patch.object(chat.rec, "search_person", return_value=["Christopher Nolan"]):
             state, found = self.absorb("person", "Christopher Nolan")
         self.assertTrue(found)
         self.assertEqual("Christopher Nolan", state["filters"]["person"])
@@ -423,7 +423,54 @@ class ChatFilterTests(unittest.TestCase):
         self.assertFalse(result["ready"])
         self.assertEqual({}, result["filters"])
         self.assertEqual("a well-loved, crowd-pleasing film", result["taste"])
-        self.assertIn("ruh halindesin", result["reply"])
+
+    def test_initial_greeting_gets_friendly_reply_without_starting_filters(self):
+        state = state_for("mood")
+        result = chat.run(
+            "answer", "naptın haciii", "", state, "Turkish", {}, "normal"
+        )
+
+        self.assertIn("İyiyim", result["reply"])
+        self.assertIn("ne izlemek istersin", result["reply"].lower())
+        self.assertFalse(result["ready"])
+        self.assertEqual({}, result["filters"])
+        self.assertEqual([], result["state"]["asked"])
+        self.assertEqual("", result["state"]["slot"])
+        self.assertNotIn("yaş", result["reply"].lower())
+
+    def test_initial_off_topic_question_gets_scope_reply_without_filters(self):
+        result = chat.run(
+            "start", "Türkiye'nin başkenti neresi?", "", {},
+            "Turkish", {}, "normal",
+        )
+
+        self.assertIn("yalnızca film ve dizi", result["reply"])
+        self.assertFalse(result["ready"])
+        self.assertEqual({}, result["filters"])
+        self.assertEqual([], result["state"]["asked"])
+        self.assertEqual("", result["state"]["slot"])
+        self.assertNotIn("yaş", result["reply"].lower())
+
+    def test_english_off_topic_question_gets_english_scope_reply(self):
+        result = chat.run(
+            "start", "What is the capital of France?", "", {},
+            "English", {}, "normal",
+        )
+
+        self.assertIn("I can only help with movie and TV", result["reply"])
+        self.assertEqual({}, result["filters"])
+        self.assertEqual([], result["state"]["asked"])
+        self.assertEqual("", result["state"]["slot"])
+
+    def test_initial_film_request_enters_recommendation_flow(self):
+        result = chat.run(
+            "start", "Romantik komedi", "", {}, "Turkish", {}, "normal"
+        )
+
+        self.assertTrue(result["state"]["intent_checked"])
+        self.assertEqual(["Comedy", "Romance"], result["filters"]["genres"])
+        self.assertEqual("age", result["state"]["slot"])
+        self.assertIn("Hangi yaş sınırı uygun?", result["reply"])
 
     def test_mood_only_kafa_dagitmak_is_retained_without_filter(self):
         state, found = self.absorb("mood", "Bugün biraz kafa dağıtmak istiyorum.")

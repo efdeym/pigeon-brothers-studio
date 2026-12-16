@@ -7,7 +7,7 @@ import time
 
 import numpy as np
 import ollama
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -56,7 +56,7 @@ class RecommendIn(BaseModel):
     said: str = ""                 # the viewer's own words
     zodiac: str | None = None
     answers: dict[str, str] = {}
-    filters: Filters = Filters()   # derived from the chat: soft ones may be loosened
+    filters: Filters = Filters()   # chat-requested filters are preserved during search
     locked: Filters = Filters()    # set in the filter panel: never loosened
     exclude_ids: list[str] = []
     count: int = 3
@@ -182,7 +182,7 @@ def ai_check(model: str | None = None):
 
 @app.post("/api/chat")
 def chat_endpoint(body: ChatIn):
-    lang = body.lang or rec.detect_lang(body.text) or "English"
+    lang = rec.detect_lang(body.text) or body.lang or "English"
     try:
         return chat.run(body.action, body.text, body.chip_id, body.state, lang,
                         active(body.ui_filters), body.flow)
@@ -204,11 +204,15 @@ def recommend(body: RecommendIn):
     soft, locked = active(body.filters), active(body.locked)
     filters = {**soft, **locked}
 
-    # Preserve all explicitly requested user filters.
-    locked_keys = set(locked)
+    # A chat filter is just as explicit as a panel filter; never silently drop it.
+    locked_keys = set(soft) | set(locked)
 
     archetype, said = body.archetype, body.said
-    lang = body.lang or rec.detect_lang(said or body.text) or "English"
+    latest_user_text = said.rsplit(" ; ", 1)[-1] if said else body.text
+    lang = (
+        rec.detect_lang(latest_user_text)
+        or (body.lang if body.lang in {"English", "Turkish"} else "English")
+    )
 
     if body.mode == "watched":
         entries = db.items("watched")
@@ -383,6 +387,15 @@ def recommend(body: RecommendIn):
                 if unrecognized_exclusions else {}
             ),
         })
+    try:
+        picks = rec.localize_picks(picks, lang, model)
+    except RuntimeError as err:
+        message = (
+            "Türkçe film özeti hazırlanamadı. Lütfen tekrar deneyin."
+            if lang == "Turkish" else "Film text could not be localized. Please try again."
+        )
+        raise HTTPException(503, message) from err
+
     intro = rec.intro_for_picks(picks, lang)
 
     print(f"[PERF] Before response: {time.perf_counter() - total_start:.2f}s", flush=True)
@@ -403,6 +416,7 @@ def recommend(body: RecommendIn):
                 i,
                 required_actor=effective_filters["person"]
                 if effective_filters.get("person_role") == "cast" else None,
+                lang=lang,
             )
             for i, p in enumerate(picks)
         ],
@@ -419,14 +433,26 @@ def imdb(imdb_id: str):
 
 
 @app.get("/api/buzz")
-def buzz(title: str, year: int = 0, lang: str = "English", model: str | None = None):
+def buzz(
+    title: str,
+    year: int = 0,
+    lang: str = "English",
+    model: str | None = None,
+    tmdb_id: int = 0,
+    people: list[str] | None = Query(default=None),
+):
     m = rec.pick_model(model)
     if not m:
         raise HTTPException(503, "No chat model found.")
     try:
-        return rec.buzz(title, year, m) # no pre-check: show the real error if it fails
+        return rec.buzz(title, year, m, lang, tmdb_id, people or [])
     except Exception as err:  # noqa: BLE001
-        raise HTTPException(502, f"Web search failed: {err}") from err
+        print(f"[LOCALIZATION] review summary failed: {err}", flush=True)
+        message = (
+            "Yorum özeti hazırlanamadı. Lütfen tekrar deneyin."
+            if lang == "Turkish" else "Review summary could not be prepared. Please try again."
+        )
+        raise HTTPException(502, message) from err
 
 
 @app.post("/api/feedback")

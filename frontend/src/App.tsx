@@ -37,21 +37,28 @@ import ZodiacPicker from "./components/ZodiacPicker";
 
 type Lang = "Turkish" | "English";
 type Stage = "idle" | "interview" | "refine";
+type LastRun = {
+  base: Base;
+  soft: Filters;
+  said: string;
+  locked: Filters;
+  lang?: Lang;
+};
 type ItemBody =
   | { kind: "bot"; text: string; chips?: Chip[] }
   | { kind: "user"; text: string }
   | { kind: "welcome" }
   | { kind: "quiz" }
   | { kind: "zodiac" }
-  | { kind: "results"; data: RecommendResponse };
+  | { kind: "results"; data: RecommendResponse; lang?: Lang };
 type Item = ItemBody & { id: number };
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 const TR_CHARS = /[çğıöşüÇĞİÖŞÜ]/;
-const TR_WORDS = new Set(["selam", "merhaba", "naber", "istiyorum", "olsun", "evet", "hayır", "hayir", "dizi", "izlemek", "türk", "aile", "komik", "korku", "ben", "bana", "öner", "oner", "ne", "nasıl"]);
-const EN_WORDS = new Set(["the", "is", "are", "what", "want", "movie", "something", "please", "hello", "hi", "yes", "no", "funny", "scary", "me", "my"]);
+const TR_WORDS = new Set(["selam", "merhaba", "naber", "istiyorum", "olsun", "evet", "hayır", "hayir", "dizi", "izlemek", "türk", "aile", "komik", "korku", "ben", "bana", "öner", "oner", "ne", "nasıl", "nasil", "romantik", "komedi", "yilbasi", "film", "filmi", "filmler", "bir", "ve", "temali", "guzel", "cok", "icin", "olan"]);
+const EN_WORDS = new Set(["the", "is", "are", "what", "want", "movie", "movies", "film", "films", "something", "please", "hello", "hi", "yes", "no", "funny", "scary", "me", "my", "i", "like", "looking", "for", "romantic", "comedy", "christmas", "new", "year", "recommend", "watch", "with", "and", "a", "to", "do"]);
 
 function detectLang(text: string): Lang | null {
   if (TR_CHARS.test(text)) return "Turkish";
@@ -62,7 +69,7 @@ function detectLang(text: string): Lang | null {
     if (TR_WORDS.has(w)) tr++;
     if (EN_WORDS.has(w)) en++;
   });
-  return tr > en ? "Turkish" : en > 0 ? "English" : null;
+  return tr > en ? "Turkish" : en > tr ? "English" : null;
 }
 
 function describeFilters(f: Filters, tr: boolean): string {
@@ -121,12 +128,7 @@ type SessionData = {
   flow: "normal" | "undecided";
   archetype: string;
   lastTaste: string;
-  lastRun: {
-    base: Base;
-    soft: Filters;
-    said: string;
-    locked: Filters;
-  } | null;
+  lastRun: LastRun | null;
 };
 
 function loadSession(): SessionData | null {
@@ -209,7 +211,7 @@ export default function App() {
   const langRef = useRef<Lang>(restoredSession?.lang ?? "English");
   const archetype = useRef(restoredSession?.archetype ?? "");
   const lastTaste = useRef(restoredSession?.lastTaste ?? "");
-  const lastRun = useRef<{ base: Base; soft: Filters; said: string; locked: Filters } | null>(restoredSession?.lastRun ?? null);
+  const lastRun = useRef<LastRun | null>(restoredSession?.lastRun ?? null);
   const boxRef = useRef<HTMLDivElement | null>(null);
   const lastRef = useRef<HTMLDivElement | null>(null);
 
@@ -233,11 +235,6 @@ export default function App() {
   const replaceItem = (id: number, body: ItemBody) => setItems((xs) => xs.map((i) => (i.id === id ? { ...body, id } : i)));
   const note = (text: string, chips?: Chip[]) => push({ kind: "bot", text, chips });
   const userSay = (text: string) => {
-    const l = detectLang(text);
-    if (l) {
-      langRef.current = l;
-      setLangState(l);
-    }
     setTurns((n) => n + 1);
     push({ kind: "user", text });
   };
@@ -443,7 +440,9 @@ const setYears = (a?: number, b?: number) => {
 
   // ---- recommendation ----
   const run = async (base: Base, soft: Filters, said: string, locked: Filters = filters) => {
-    lastRun.current = { base, soft, said, locked };
+    const resultLang = langRef.current;
+    const localize = (en: string, tur: string) => resultLang === "Turkish" ? tur : en;
+    lastRun.current = { base, soft, said, locked, lang: resultLang };
     lastTaste.current = base.text || lastTaste.current;
     setPhase("popcorn");
     audio.loop("popcorn", true); // plays for as long as the search takes
@@ -453,7 +452,7 @@ const setYears = (a?: number, b?: number) => {
     try {
       data = await recommend({
         ...base, said, filters: soft, locked, exclude_ids: [...shown.current], count,
-        lang: langRef.current, model: model || undefined, web, archetype: archetype.current,
+        lang: resultLang, model: model || undefined, web, archetype: archetype.current,
       });
       const left = 500 - (Date.now() - started);
       if (left > 0) await sleep(left);
@@ -480,54 +479,54 @@ const setYears = (a?: number, b?: number) => {
     window.setTimeout(() => audio.play("ticketTear"), 450);
 
     if (data.dropped.length > 0) {
-      const names = data.dropped.map((k) => (DROP_LABEL[k] ? tr(DROP_LABEL[k][0], DROP_LABEL[k][1]) : k)).join(", ");
-      note(tr(`Too few matches, so I loosened: ${names}.`, `Yeterli film çıkmadı, şunları gevşettim: ${names}.`));
+      const names = data.dropped.map((k) => (DROP_LABEL[k] ? localize(DROP_LABEL[k][0], DROP_LABEL[k][1]) : k)).join(", ");
+      note(localize(`Too few matches, so I loosened: ${names}.`, `Yeterli film çıkmadı, şunları gevşettim: ${names}.`));
     } else if (data.picks.length < count) {
-      note(tr(`Only ${data.picks.length} film(s) match your filters.`, `Filtrelerine uyan sadece ${data.picks.length} film var.`));
+      note(localize(`Only ${data.picks.length} film(s) match your filters.`, `Filtrelerine uyan sadece ${data.picks.length} film var.`));
     }
     data.unrecognized_exclusions?.forEach((phrase) => {
-      note(tr(
+      note(localize(
         `I couldn't recognize "${phrase}" as a genre or series, so I continued with the other filters.`,
         `"${phrase}" ifadesini tür ya da seri olarak tanıyamadım; diğer filtrelerle devam ettim.`,
       ));
     });
-    if (data.used_web) note(tr("I also searched the internet (TMDB) for this.", "Bunun için internette de (TMDB) aradım."));
-         push({ kind: "results", data });
+    if (data.used_web) note(localize("I also searched the internet (TMDB) for this.", "Bunun için internette de (TMDB) aradım."));
+    push({ kind: "results", data, lang: resultLang });
 
       push({
         kind: "bot",
-        text: tr(
+        text: localize(
           "Not quite right? Refine your recommendations.",
           "Tam istediğin gibi değil mi? Önerilerini kişiselleştir."
         ),
         chips: [
           {
             id: "r_funny",
-            label: tr("😂 Funnier", "😂 Daha komik")
+            label: localize("😂 Funnier", "😂 Daha komik")
           },
           {
             id: "r_romance",
-            label: tr("💕 More romantic", "💕 Daha romantik")
+            label: localize("💕 More romantic", "💕 Daha romantik")
           },
           {
             id: "r_cry",
-            label: tr("😢 More emotional", "😢 Daha duygusal")
+            label: localize("😢 More emotional", "😢 Daha duygusal")
           },
           {
             id: "r_dark",
-            label: tr("🌑 Darker", "🌑 Daha karanlık")
+            label: localize("🌑 Darker", "🌑 Daha karanlık")
           },
           {
             id: "r_short",
-            label: tr("⏱ Under 100 min", "⏱ 100 dk altı")
+            label: localize("⏱ Under 100 min", "⏱ 100 dk altı")
           },
           {
             id: "r_new",
-            label: tr("🎬 More recent", "🎬 Daha yeni")
+            label: localize("🎬 More recent", "🎬 Daha yeni")
           },
           {
             id: "r_rating",
-            label: tr("⭐ Rating 7+", "⭐ 7 ve üzeri puan")
+            label: localize("⭐ Rating 7+", "⭐ 7 ve üzeri puan")
           }
         ]
       });
@@ -622,6 +621,11 @@ const setYears = (a?: number, b?: number) => {
     const t = text.trim();
     if (!t || busy) return;
     setInput("");
+    if (!chip) {
+      const nextLang = detectLang(t) ?? "English";
+      langRef.current = nextLang;
+      setLangState(nextLang);
+    }
     userSay(t);
     if (stageRef.current === "refine") void chatCall("refine", t, chip?.id ?? "");
     else if (stageRef.current === "interview") void chatCall("answer", t, chip?.id ?? "");
@@ -780,6 +784,8 @@ const handleDeleteChat = async (chatId: string) => {
 };
 
   const resetAll = () => {
+    langRef.current = "English";
+    setLangState("English");
     setItems([]);
     setFilters({});
     shown.current = new Set();
@@ -835,7 +841,7 @@ const handleDeleteChat = async (chatId: string) => {
         locked: lr.locked,
         exclude_ids: [...shown.current],
         count: 1,
-        lang: langRef.current,
+        lang: lr.lang ?? langRef.current,
         model: model || undefined,
         web,
         archetype: archetype.current,
@@ -1013,7 +1019,7 @@ onDelete={(id) => void handleDeleteChat(id)}
                   {it.kind === "results" && (
                     <div className="space-y-4">
                       {it.data.intro && <Bubble who="bot">{it.data.intro}</Bubble>}
-                      <Ticket ticket={it.data.ticket} archetype={it.data.archetype} />
+                      <Ticket ticket={it.data.ticket} archetype={it.data.archetype} lang={it.lang ?? lang} />
                       <div className="grid gap-4 [grid-template-columns:repeat(auto-fill,minmax(250px,1fr))]">
                         {it.data.picks.map((p) => (
                           <PosterCard
@@ -1022,7 +1028,7 @@ onDelete={(id) => void handleDeleteChat(id)}
   saved={saved.has(p.id)}
   disliked={disliked.has(p.id)}
   busy={busyId === p.id}
-  lang={lang}
+  lang={it.lang ?? lang}
   model={model}
   onWatch={() => toggleWatch(p)}
   onSwap={() => replacePick(it.id, p, "swap")}
@@ -1032,7 +1038,9 @@ onDelete={(id) => void handleDeleteChat(id)}
                         ))}
                       </div>
                       <p className="text-center font-mono text-sm text-cream/50">
-                        Not quite right? Tell me what to change: "darker", "shorter", "a Turkish film"… or start a New chat.
+                        {(it.lang ?? lang) === "Turkish"
+                          ? 'Tam istediğin gibi değil mi? "daha karanlık", "daha kısa" veya "Türk filmi" gibi değişiklikler isteyebilir ya da yeni sohbet başlatabilirsin.'
+                          : 'Not quite right? Tell me what to change: "darker", "shorter", "a Turkish film"… or start a New chat.'}
                       </p>
                     </div>
                   )}
