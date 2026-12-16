@@ -1,6 +1,5 @@
 import { FALLBACK_COUNTRIES } from "../data/countries";
 import type { Facets, Filters } from "../types";
-import PersonInput from "./PersonInput";
 import YearStrip from "./YearStrip";
 
 interface Props {
@@ -88,33 +87,55 @@ export default function FilterPanel(p: Props) {
         )}
       </label>
       <label className={lab}>
-        Length
-        <select className={sel} value={f.max_runtime ?? ""} onChange={(e) => p.setFilter("max_runtime", num(e.target.value))}>
-          <option value="">Any length</option>
-          <option value="90">Up to 90 min</option>
-          <option value="120">Up to 2 h</option>
-          <option value="150">Up to 2.5 h</option>
-        </select>
-      </label>
+  Length
+  <select
+    className={sel}
+    value={f.max_runtime ?? ""}
+    onChange={(e) =>
+      p.setFilter("max_runtime", num(e.target.value))
+    }
+  >
+    <option value="">Any length</option>
+    <option value="90">Up to 90 min</option>
+    <option value="99">Under 100 min</option>
+    <option value="120">Up to 2 h</option>
+    <option value="150">Up to 2.5 h</option>
+
+    {f.max_runtime !== undefined &&
+      ![90, 99, 120, 150].includes(f.max_runtime) && (
+        <option value={f.max_runtime}>
+          Up to {f.max_runtime} min
+        </option>
+      )}
+  </select>
+</label>
       <label className={lab}>
-        Minimum TMDB rating
-        <select className={sel} value={f.min_rating ?? ""} onChange={(e) => p.setFilter("min_rating", num(e.target.value))}>
-          <option value="">Any</option>
-          <option value="6">6+</option>
-          <option value="7">7+</option>
-          <option value="8">8+</option>
-        </select>
-      </label>
-      <div className={lab}>
-        Actor or director
-        <PersonInput value={f.person} onChange={(n) => p.setFilter("person", n)} />
-      </div>
-      <label className={lab}>
-        Suggestions per search
-        <select className={sel} value={p.count} onChange={(e) => p.setCount(Number(e.target.value))}>
-          {[3, 4, 5, 6].map((n) => <option key={n} value={n}>{n}</option>)}
-        </select>
-      </label>
+  Minimum TMDB rating
+  <select
+    className={sel}
+    value={f.min_rating ?? ""}
+    onChange={(e) =>
+      p.setFilter("min_rating", num(e.target.value))
+    }
+  >
+    <option value="">Any</option>
+    <option value="6">6+</option>
+    <option value="7">7+</option>
+    <option value="8">8+</option>
+
+    {f.min_rating !== undefined &&
+      ![6, 7, 8].includes(f.min_rating) && (
+        <option value={f.min_rating}>
+          {Math.abs(
+            f.min_rating - Math.round(f.min_rating * 100000) / 100000
+          ) < 0.000002 &&
+          f.min_rating > Math.round(f.min_rating * 100000) / 100000
+            ? `Above ${Math.round(f.min_rating * 100000) / 100000}`
+            : `${f.min_rating}+`}
+        </option>
+      )}
+  </select>
+</label>
       <label className="flex items-start gap-2 text-sm text-cream/80">
         <input type="checkbox" className="mt-1" checked={p.web} onChange={(e) => p.setWeb(e.target.checked)} />
         <span>

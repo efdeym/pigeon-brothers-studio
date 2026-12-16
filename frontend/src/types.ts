@@ -63,6 +63,7 @@ export interface RecommendBody {
   model?: string;
   web?: boolean;
   archetype?: string;
+  fast_swap?: boolean;
 }
 
 export type Base = Pick<RecommendBody, "mode" | "text" | "zodiac" | "answers">;
@@ -110,4 +111,25 @@ export interface Health {
 export interface AiCheck {
   checks: { status: "ok" | "bad" | "info"; text: string }[];
   model: string | null;
+}
+// ---- Chat history types ----
+
+export interface ChatSummary {
+  id: string;
+  title: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ChatSession extends ChatSummary {
+  payload: Record<string, unknown>;
+}
+
+export interface ChatSaveBody {
+  title: string;
+  payload: Record<string, unknown>;
+}
+
+export interface ChatRenameBody {
+  title: string;
 }

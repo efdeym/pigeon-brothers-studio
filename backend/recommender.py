@@ -1,12 +1,14 @@
 """Local search (numpy) + optional TMDB web search. Metadata templates explain picks."""
 
 from __future__ import annotations
+from functools import lru_cache
 
 import json
 import math
 import re
 import socket
 import time
+import atexit
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
@@ -33,9 +35,19 @@ except ImportError:  # older package name
 CERT_ORDER = ["G", "PG", "PG-13", "R", "NC-17"]
 TV_CERTS = {"TV-Y": "G", "TV-Y7": "G", "TV-G": "G", "TV-PG": "PG", "TV-14": "PG-13", "TV-MA": "R"}
 RISKY = {"horror", "crime", "thriller", "war"}
-SOFT = ["genres", "min_rating", "max_runtime", "min_year", "max_year"]  # may be loosened
 
-HARD = {"max_cert", "country", "person", "exclude_genres", "exclude_themes"}
+
+SOFT = ["genres", "min_year", "max_year"]
+
+HARD = {
+    "max_cert",
+    "country",
+    "person",
+    "exclude_genres",
+    "exclude_themes",
+    "min_rating",
+    "max_runtime",
+}
 
 GENRE_ALIASES = {
     "Action": ("aksiyon",),
@@ -110,11 +122,13 @@ EN_STOP = {"the", "and", "with", "that", "this", "for", "you", "your", "because"
            "from", "when", "into", "about", "which", "they", "their", "while", "are", "was", "has", "have"}
 TR_STOP = {"ve", "bir", "bu", "ile", "için", "gibi", "olan", "daha", "ama", "çok"}
 
-CHOOSE_PROMPT = """You are the Chief Projectionist, a warm, witty film curator.
-The viewer said: "<<SAID>>"
-What they want (summary): <<TASTE>>
 
-Candidates (the ONLY films you may recommend):
+CHOOSE_PROMPT = """Select <<COUNT>> films matching the viewer.
+
+Request: <<SAID>>
+Taste: <<TASTE>>
+
+Films:
 <<CANDIDATES>>
 
 Choose the <<COUNT>> best matches. Return JSON only:
@@ -135,6 +149,9 @@ class Index:
 
 
 _client = chromadb.PersistentClient(path=CHROMA_DIR)
+_ollama_client = ollama.Client()
+
+atexit.register(_ollama_client.close)
 _index: Index | None = None
 _facets: dict | None = None
 _people: list | None = None
@@ -195,7 +212,7 @@ def detect_lang(text: str) -> str | None:
 
 def chat_models() -> list[str]:
     try:
-        return [m.model for m in ollama.list().models if "embed" not in m.model.lower()]
+        return [m.model for m in _ollama_client.list().models if "embed" not in m.model.lower()]
     except Exception:  # noqa: BLE001
         return []
 
@@ -210,13 +227,13 @@ def pick_model(preferred: str | None = None) -> str | None:
                 return name
     return None
 
-
+@lru_cache(maxsize=256)
 def to_english(text: str, model: str, force: bool = False) -> str:
     """The embedding model is English-focused. Translate when the chat is Turkish or text has accents."""
     if not (force or NON_ASCII.search(text)):
         return text
     try:
-        out = ollama.chat(
+        out = _ollama_client.chat(
             model=model,
             messages=[{"role": "user", "content": "Translate to English. Output only the translation.\n\n" + text}],
             options={"temperature": 0, "num_predict": 160},
@@ -345,19 +362,23 @@ def genre_maps() -> tuple[dict, dict]:
 
 def embed_docs(texts: list[str]) -> np.ndarray:
     arr = np.asarray(
-        ollama.embed(model=EMBED_MODEL, input=[f"search_document: {t}" for t in texts], keep_alive=KEEP_ALIVE)["embeddings"],
+        _ollama_client.embed(model=EMBED_MODEL, input=[f"search_document: {t}" for t in texts], keep_alive=KEEP_ALIVE)["embeddings"],
         dtype=np.float32,
     )
     return arr / (np.linalg.norm(arr, axis=1, keepdims=True) + 1e-9)
 
 
+@lru_cache(maxsize=256)
 def embed_query(text: str) -> np.ndarray:
     v = np.asarray(
-        ollama.embed(model=EMBED_MODEL, input=f"search_query: {text}", keep_alive=KEEP_ALIVE)["embeddings"][0],
+       _ollama_client.embed(
+            model=EMBED_MODEL,
+            input=f"search_query: {text}",
+            keep_alive=KEEP_ALIVE
+        )["embeddings"][0],
         dtype=np.float32,
     )
     return v / (np.linalg.norm(v) + 1e-9)
-
 
 def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
     """Extra candidates from TMDB discover. Returns (candidates, note)."""
@@ -400,11 +421,23 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
                 date = m.get("release_date") or ""
                 if cid in exclude or len(date) < 4:
                     continue
+                runtime = 0
+
+                if f.get("max_runtime"):
+                    try:
+                        details = tmdb_get(f"/movie/{m['id']}")
+                        runtime = details.get("runtime") or 0
+                    except Exception:
+                        continue
+
+                    if runtime <= 0 or runtime > f["max_runtime"]:
+                        continue
+
                 ov = (m.get("overview") or "").strip()
                 out.append({
                     "id": cid, "tmdb_id": m["id"], "title": m.get("title", ""), "year": int(date[:4]),
                     "type": "movie", "genres": "|".join(by_id[g] for g in m.get("genre_ids", []) if g in by_id),
-                    "rating": m.get("vote_average", 0), "runtime": 0, "director": "", "cast": "",
+                    "rating": m.get("vote_average", 0), "runtime": runtime, "director": "", "cast": "",
                     "countries": f.get("country", ""), "country_names": country_name(f["country"]) if f.get("country") else "",
                     "overview": ov if len(ov) > 40 else "No English synopsis available.",
                     "_emb": ov if len(ov) > 40 else "", "imdb_id": "", "cert": "", "source": "web",
@@ -713,7 +746,7 @@ def search(
 
 
 def _wants_web(f: dict, local: list, need: int) -> bool:
-    return len(local) < need or "country" in f or "person" in f or f.get("min_year", 0) >= 2016
+    return len(local) < need
 
 
 def gather(
@@ -782,11 +815,16 @@ def first_sentences(text: str, n: int = 2) -> str:
 
 
 def _line(c: dict) -> str:
-    cast = ", ".join(split(c.get("cast"))[:3]) or "?"
+    cast = ", ".join(split(c.get("cast"))[:2]) or "?"
     director = ", ".join(split(c.get("director"))) or "?"
-    return (f"[{c['id']}] {c['title']} ({c['year']}) | {', '.join(split(c.get('genres')))} | "
-            f"dir: {director} | cast: {cast} | {c['overview'][:240]}")
+    genres = ", ".join(split(c.get("genres")))
+    overview = (c.get("overview") or "")[:150]
 
+    return (
+        f"[{c['id']}] {c['title']} ({c['year']}) | "
+        f"{genres} | dir: {director} | cast: {cast} | "
+        f"{overview}"
+    )
 
 def mixed(text: str, lang: str, title: str) -> bool:
     """True if the text mixes languages (so we do not show it)."""
@@ -952,20 +990,44 @@ def _intro_for_picks(picks: list[dict], lang: str) -> str:
 
 def choose(taste: str, said: str, cands: list[dict], model: str, lang: str, count: int = 3):
     by_id = {c["id"]: c for c in cands}
+    count = min(count, len(by_id))
+
+    if count <= 0:
+        return "", []
     prompt = (CHOOSE_PROMPT.replace("<<SAID>>", said or taste).replace("<<TASTE>>", taste)
               .replace("<<CANDIDATES>>", "\n".join(_line(c) for c in cands))
               .replace("<<COUNT>>", str(count)).replace("<<LANG>>", lang))
     picks = []
     try:
-        out = ollama.chat(
+        out = _ollama_client.chat(
             model=model, messages=[{"role": "user", "content": prompt}], format="json", keep_alive=KEEP_ALIVE,
-            options={"temperature": 0.3, "num_ctx": 4096, "num_predict": 250 + 150 * count},
+            options={
+                "temperature": 0.2,
+                "num_ctx": 4096,
+                "num_predict": 80 + 60 * count,
+            },
         )
+
         data = json.loads(out["message"]["content"])
-        for p in data.get("picks", []):
+
+        if not isinstance(data, dict):
+            raise ValueError("Invalid AI response format")
+
+        raw_picks = data.get("picks", [])
+        if not isinstance(raw_picks, list):
+            raw_picks = []
+
+        for p in raw_picks:
+            if len(picks) >= count:
+                break
+            if not isinstance(p, dict):
+                continue
             pid = p.get("id")
-            if pid in by_id and not any(same_movie(by_id[pid], chosen) for chosen in picks):
-                picks.append({**by_id[pid], "why": ""})
+            if not isinstance(pid, str) or pid not in by_id:
+                continue
+            if any(same_movie(by_id[pid], chosen) for chosen in picks):
+                continue
+            picks.append({**by_id[pid], "why": ""})
     except Exception as err:  # noqa: BLE001
         print(f"[choose] LLM step failed: {err}")
     for c in cands:  # top up from the ranking
@@ -976,7 +1038,7 @@ def choose(taste: str, said: str, cands: list[dict], model: str, lang: str, coun
     for p in picks:
         # Keep explanations deterministic and grounded in candidate metadata.
         p["why"] = template_why(p, lang, taste, said)
-        p["synopsis"] = first_sentences(p["overview"])  # original text: accurate by construction
+        p["synopsis"] = first_sentences(p.get("overview") or "")  # original text: accurate by construction
     selected = picks[:count]
     return _intro_for_picks(selected, lang), selected
 
@@ -1054,7 +1116,7 @@ def buzz(title: str, year: int, model: str) -> dict:
     prompt = (f"Summarize in 2-3 plain English sentences what critics and viewers say about the film "
               f"'{title}' ({year}), using ONLY these web snippets. If they do not say, say you could not "
               f"find opinions. No spoilers.\n\n{snippets}")
-    out = ollama.chat(model=model, messages=[{"role": "user", "content": prompt}],
+    out = _ollama_client.chat(model=model, messages=[{"role": "user", "content": prompt}],
                       options={"temperature": 0.2, "num_predict": 250}, keep_alive=KEEP_ALIVE)
     return {
         "summary": out["message"]["content"].strip(),

@@ -59,6 +59,7 @@ class RecommendIn(BaseModel):
     model: str | None = None
     web: bool = True
     archetype: str = ""
+    fast_swap: bool = False
 
 
 class ChatIn(BaseModel):
@@ -76,6 +77,15 @@ class FeedbackIn(BaseModel):
     title: str = ""
     action: str                    # watchlist | unwatchlist | watched | unwatched | dislike | swap
     card: dict | None = None
+
+
+class ChatSaveIn(BaseModel):
+    title: str = "New chat"
+    payload: dict
+
+
+class ChatRenameIn(BaseModel):
+    title: str
 
 
 @app.get("/api/health")
@@ -177,13 +187,21 @@ def chat_endpoint(body: ChatIn):
 
 @app.post("/api/recommend")
 def recommend(body: RecommendIn):
+    total_start = time.perf_counter()
+
+    t = time.perf_counter()
     model = rec.pick_model(body.model)
+    print(f"[PERF] Model selection: {time.perf_counter() - t:.2f}s", flush=True)
+    print(f"[PERF] Selected model: {model}", flush=True)
     if not model:
         raise HTTPException(503, "No chat model found. Run: ollama pull qwen2.5:7b")
 
     soft, locked = active(body.filters), active(body.locked)
     filters = {**soft, **locked}
-    locked_keys = set(locked) | {k for k in soft if k in rec.HARD}
+
+    # Preserve all explicitly requested user filters.
+    locked_keys = set(locked) | set(soft)
+
     archetype, said = body.archetype, body.said
     lang = body.lang or rec.detect_lang(said or body.text) or "English"
 
@@ -202,18 +220,48 @@ def recommend(body: RecommendIn):
             filters = {**soft, **locked}
             archetype = archetype or test_arch
         elif body.mode == "zodiac":
-            query = f"{vibes.from_zodiac(body.zodiac or '')} {body.text}".strip()
+            zodiac_taste = vibes.from_zodiac(body.zodiac or "")
+            user_text = body.text.strip()
+
+            if not zodiac_taste:
+                raise HTTPException(
+                    status_code=400,
+                    detail="INVALID_ZODIAC"
+                )
+
+            if user_text:
+                parsed = chat.parse_text(
+                    user_text,
+                    rec.facets()["genres"]
+                )
+
+                explicit_filters = parsed["filters"]
+
+                soft = chat.merge(soft, explicit_filters)
+                filters = {**soft, **locked}
+                locked_keys.update(explicit_filters)
+
+                query = user_text
+            else:
+                query = zodiac_taste
         else:
             query = body.text.strip()
         if not query:
             raise HTTPException(400, "Empty request")
+        t = time.perf_counter()
         english = rec.to_english(query, model)[-600:]
+        print(f"[PERF] Translation: {time.perf_counter() - t:.2f}s", flush=True)
+
+        t = time.perf_counter()
         vec = rec.embed_query(english)
+        print(f"[PERF] Embedding: {time.perf_counter() - t:.2f}s", flush=True)
 
     exclude = set(body.exclude_ids) | db.excluded_ids()
     excluded_movies_fn = getattr(db, "excluded_movies", None)
     excluded_movies = excluded_movies_fn() if callable(excluded_movies_fn) else []
     try:
+        t = time.perf_counter()
+
         gather_args = (
             vec, filters, locked_keys, exclude, body.count,
             body.web,
@@ -228,6 +276,12 @@ def recommend(body: RecommendIn):
             cands, dropped, used_web, web_note = rec.gather(
                 *gather_args, k=max(8, body.count * 2)
             )
+
+        print(f"[PERF] Film search: {time.perf_counter() - t:.2f}s", flush=True)
+        print(f"[PERF] Candidates: {len(cands)}", flush=True)
+        print(f"[PERF] Web used: {used_web}", flush=True)
+        print(f"[PERF] Web status: {web_note}", flush=True)
+
     except Exception as err:  # noqa: BLE001
         raise HTTPException(503, f"Film index not ready: run python ingest.py ({err})") from err
     if not cands:
@@ -238,7 +292,39 @@ def recommend(body: RecommendIn):
             "dropped": dropped,
         })
 
-    intro, picks = rec.choose(english, said, cands, model, lang, body.count)
+    if body.fast_swap:
+        intro = ""
+        picks = []
+
+        for candidate in cands:
+            if len(picks) >= body.count:
+                break
+
+            if any(p["id"] == candidate["id"] for p in picks):
+                continue
+
+            pick = dict(candidate)
+            pick["why"] = rec.template_why(pick, lang)
+            pick["synopsis"] = rec.first_sentences(
+                pick.get("overview") or ""
+            )
+            picks.append(pick)
+
+    else:
+        t = time.perf_counter()
+
+        intro, picks = rec.choose(
+            english,
+            said,
+            cands,
+            model,
+            lang,
+            body.count
+        )
+
+        print(f"[PERF] AI selection: {time.perf_counter() - t:.2f}s", flush=True)
+
+    print(f"[PERF] Before response: {time.perf_counter() - total_start:.2f}s", flush=True)
     return {
         "archetype": archetype or vibes.DEFAULT_ARCHETYPE,
         "intro": intro,
@@ -295,3 +381,64 @@ def watchlist():
 @app.get("/api/watched")
 def watched():
     return rec.cards_from_entries(db.items("watched"))
+
+
+# ---- Chat history endpoints ----
+
+@app.get("/api/chats")
+def list_chat_sessions():
+    return db.list_chats()
+
+
+@app.get("/api/chats/{chat_id}")
+def get_chat_session(chat_id: str):
+    session = db.get_chat(chat_id)
+
+    if session is None:
+        raise HTTPException(404, "Chat not found")
+
+    return session
+
+
+@app.put("/api/chats/{chat_id}")
+def save_chat_session(chat_id: str, body: ChatSaveIn):
+    title = body.title.strip()[:100] or "New chat"
+
+    db.save_chat(
+        chat_id=chat_id,
+        title=title,
+        payload=body.payload,
+    )
+
+    return db.get_chat(chat_id)
+
+
+@app.patch("/api/chats/{chat_id}")
+def rename_chat_session(chat_id: str, body: ChatRenameIn):
+    if db.get_chat(chat_id) is None:
+        raise HTTPException(404, "Chat not found")
+
+    title = body.title.strip()
+
+    if not title:
+        raise HTTPException(400, "Chat title cannot be empty")
+
+    if len(title) > 100:
+        raise HTTPException(400, "Chat title is too long")
+
+    db.rename_chat(chat_id, title)
+
+    return db.get_chat(chat_id)
+
+
+@app.delete("/api/chats/{chat_id}")
+def delete_chat_session(chat_id: str):
+    if db.get_chat(chat_id) is None:
+        raise HTTPException(404, "Chat not found")
+
+    db.delete_chat(chat_id)
+
+    return {
+        "ok": True,
+        "id": chat_id,
+    }
