@@ -31,7 +31,6 @@ export interface RecommendResponse {
   relaxed: boolean;
   dropped: string[];
   used_web: boolean;
-  web_note: string;
   query: string;
   picks: Title[];
   ticket: Ticket;

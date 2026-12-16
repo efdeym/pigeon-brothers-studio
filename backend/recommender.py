@@ -1,9 +1,10 @@
-"""Local search (numpy) + optional TMDB web search. The LLM only chooses and explains."""
+"""Local search (numpy) + optional TMDB web search. Metadata templates explain picks."""
 
 from __future__ import annotations
 from functools import lru_cache
 
 import json
+import math
 import re
 import socket
 import time
@@ -11,6 +12,7 @@ import atexit
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 
 import chromadb
 import numpy as np
@@ -45,6 +47,36 @@ HARD = {
     "exclude_themes",
     "min_rating",
     "max_runtime",
+}
+
+GENRE_ALIASES = {
+    "Action": ("aksiyon",),
+    "Adventure": ("macera",),
+    "Animation": ("animasyon", "cartoon", "çizgi film"),
+    "Comedy": ("komedi",),
+    "Crime": ("suç",),
+    "Documentary": ("belgesel",),
+    "Drama": ("dram",),
+    "Family": ("aile",),
+    "Fantasy": ("fantastik",),
+    "History": ("tarih",),
+    "Horror": ("korku",),
+    "Music": ("müzik", "musical"),
+    "Mystery": ("gizem",),
+    "Romance": ("romantik",),
+    "Science Fiction": ("sci-fi", "sci fi", "scifi", "bilim kurgu", "bilimkurgu"),
+    "TV Movie": ("television movie", "televizyon filmi"),
+    "Thriller": ("gerilim",),
+    "War": ("savaş",),
+    "Western": ("vahşi batı",),
+}
+GENRE_TURKISH = {
+    "Action": "Aksiyon", "Adventure": "Macera", "Animation": "Animasyon",
+    "Comedy": "Komedi", "Crime": "Suç", "Documentary": "Belgesel",
+    "Drama": "Dram", "Family": "Aile", "Fantasy": "Fantastik", "History": "Tarih",
+    "Horror": "Korku", "Music": "Müzik", "Mystery": "Gizem", "Romance": "Romantik",
+    "Science Fiction": "Bilim kurgu", "TV Movie": "TV filmi", "Thriller": "Gerilim",
+    "War": "Savaş", "Western": "Vahşi Batı",
 }
 
 _GHOST = r"\b(ghosts?|spirits?|haunt\w*|possess\w*|poltergeist\w*|specters?|spectres?|ruh\w*|hayalet\w*)\b"
@@ -99,22 +131,10 @@ Taste: <<TASTE>>
 Films:
 <<CANDIDATES>>
 
-Return JSON only:
-{"intro":"...","picks":[{"id":"...","why":"..."}]}
+Choose the <<COUNT>> best matches. Return JSON only:
+{"picks": [{"id": "..."}]}
 
-Rules:
-- Write entirely in <<LANG>>.
-- Select exactly <<COUNT>> unique film IDs.
-- Use only IDs from the provided films.
-- Intro: maximum 8 words.
-- Each why: maximum 12 words.
-- Write complete sentences ending with punctuation.
-- Explain how each film matches the viewer's request.
-- Use only facts provided in the film data.
-- Never invent plot details, actors or directors.
-- Do not mix languages.
-- No spoilers.
-"""
+Use only candidate ids. Never invent facts."""
 
 INTRO = {"Turkish": "Senin için seçtiklerim:", "English": "Here's tonight's programme:"}
 
@@ -523,24 +543,50 @@ def film_blurb(title_id: str) -> str:
 
 
 # ---------- search ----------
+def _finite_number(value):
+    """Return a finite numeric value, or None for missing/invalid metadata."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _year_number(value):
+    number = _finite_number(value)
+    if number is None or number <= 0 or not number.is_integer():
+        return None
+    return int(number)
+
+
 def passes(m: dict, f: dict) -> bool:
     web = m.get("source") == "web"
     if m.get("type") == "tv":  # films only
         return False
-    
-    if f.get("max_runtime"):
-        runtime = m.get("runtime") or 0
-
-        if runtime <= 0 or runtime > f["max_runtime"]:
+    if "max_runtime" in f and f["max_runtime"] is not None:
+        runtime = _finite_number(m.get("runtime"))
+        max_runtime = _finite_number(f["max_runtime"])
+        if runtime is None or runtime <= 0 or max_runtime is None or runtime > max_runtime:
             return False
-
-    y = m.get("year", 0)
-    if f.get("min_year") and y < f["min_year"]:
+    year_filtered = any(f.get(key) is not None for key in ("min_year", "max_year"))
+    year = _year_number(m.get("year")) if year_filtered else None
+    if year_filtered and year is None:
         return False
-    if f.get("max_year") and y > f["max_year"]:
-        return False
-    if f.get("min_rating") and m.get("rating", 0) < f["min_rating"]:
-        return False
+    if f.get("min_year") is not None:
+        min_year = _year_number(f["min_year"])
+        if min_year is None or year < min_year:
+            return False
+    if f.get("max_year") is not None:
+        max_year = _year_number(f["max_year"])
+        if max_year is None or year > max_year:
+            return False
+    if "min_rating" in f and f["min_rating"] is not None:
+        rating = _finite_number(m.get("rating"))
+        min_rating = _finite_number(f["min_rating"])
+        if rating is None or not 0 <= rating <= 10 or min_rating is None or rating < min_rating:
+            return False
     genres = {g.lower() for g in split(m.get("genres"))}
     if f.get("genres") and not genres & {g.lower() for g in f["genres"]}:
         return False
@@ -558,25 +604,142 @@ def passes(m: dict, f: dict) -> bool:
     if f.get("person") and norm_text(f["person"]) not in m.get("_p", ""):
         return False
     cap = f.get("max_cert")
-    if cap in CERT_ORDER[:3]:
-        cert = m.get("cert", "")
-        if cert:
-            if CERT_ORDER.index(cert) > CERT_ORDER.index(cap):
-                return False
-        elif _has_certs or genres & RISKY:  # unknown rating: be careful with families
+    if cap in CERT_ORDER:
+        raw_cert = m.get("cert")
+        cert = norm_cert(raw_cert) if isinstance(raw_cert, str) else ""
+        if not cert:
+            # A missing certification does not prove that a film is suitable.
+            return False
+        if CERT_ORDER.index(cert) > CERT_ORDER.index(cap):
             return False
     return True
 
 
-def search(vec: np.ndarray, filters: dict, exclude: set[str], k: int = 8) -> list[dict]:
+def _identity_text(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"[^a-z0-9]+", " ", norm_text(value)).strip()
+
+
+def _tmdb_identity(movie: dict) -> tuple[str, str] | None:
+    value = _finite_number(movie.get("tmdb_id"))
+    if value is not None and value > 0 and value.is_integer():
+        media_type = str(movie.get("type") or "movie").casefold()
+        return media_type, str(int(value))
+
+    # Production local/web IDs are generated directly from the TMDB movie ID.
+    match = re.fullmatch(r"movie-(\d+)", str(movie.get("id") or movie.get("title_id") or ""), re.I)
+    return ("movie", match.group(1)) if match else None
+
+
+def _imdb_identity(movie: dict) -> str:
+    value = _identity_text(str(movie.get("imdb_id") or ""))
+    return "" if value in {"", "n a", "none", "unknown"} else value.replace(" ", "")
+
+
+def _metadata_names(value) -> set[str]:
+    if isinstance(value, str):
+        values = split(value)
+    elif isinstance(value, (list, tuple, set)):
+        values = value
+    else:
+        values = []
+    return {name for item in values if (name := _identity_text(str(item)))}
+
+
+def _overview_similarity(left: dict, right: dict) -> float:
+    a = _identity_text(left.get("overview") or left.get("_o") or "")
+    b = _identity_text(right.get("overview") or right.get("_o") or "")
+    if not a or not b:
+        return 0.0
+    return SequenceMatcher(None, a, b, autojunk=False).ratio()
+
+
+def _metadata_same_movie(left: dict, right: dict) -> bool:
+    left_titles = {
+        key for key in (
+            _identity_text(left.get("title")),
+            _identity_text(left.get("original_title")),
+            _identity_text(left.get("original_name")),
+        ) if key
+    }
+    right_titles = {
+        key for key in (
+            _identity_text(right.get("title")),
+            _identity_text(right.get("original_title")),
+            _identity_text(right.get("original_name")),
+        ) if key
+    }
+    left_year, right_year = _year_number(left.get("year")), _year_number(right.get("year"))
+    if not left_titles & right_titles or left_year is None or left_year != right_year:
+        return False
+
+    directors_left = _metadata_names(left.get("director"))
+    directors_right = _metadata_names(right.get("director"))
+    cast_left = _metadata_names(left.get("cast"))
+    cast_right = _metadata_names(right.get("cast"))
+    shared_cast = len(cast_left & cast_right)
+    runtime_left, runtime_right = _finite_number(left.get("runtime")), _finite_number(right.get("runtime"))
+    same_runtime = (
+        runtime_left is not None and runtime_right is not None
+        and runtime_left > 0 and runtime_right > 0
+        and abs(runtime_left - runtime_right) <= 3
+    )
+    overview_match = _overview_similarity(left, right) >= 0.92
+
+    shared_director = bool(directors_left and directors_right and directors_left & directors_right)
+    if directors_left and directors_right and not shared_director:
+        return False
+    if shared_director:
+        # A shared title/year/director can still describe separate films. Require
+        # at least two independent corroborating metadata fields before merging.
+        return sum((shared_cast >= 1, same_runtime, overview_match)) >= 2
+
+    # Without a shared director, require several independent metadata signals.
+    return shared_cast >= 2 and same_runtime and overview_match
+
+
+def same_movie(left: dict, right: dict) -> bool:
+    """Compare movie identity conservatively, preferring shared external IDs."""
+    left_id = str(left.get("id") or left.get("title_id") or "")
+    right_id = str(right.get("id") or right.get("title_id") or "")
+    if left_id and left_id == right_id:
+        return True
+
+    left_tmdb, right_tmdb = _tmdb_identity(left), _tmdb_identity(right)
+    left_imdb, right_imdb = _imdb_identity(left), _imdb_identity(right)
+    if left_tmdb and right_tmdb and left_tmdb == right_tmdb:
+        return True
+    if left_imdb and right_imdb and left_imdb == right_imdb:
+        return True
+
+    # Conflicting IDs of the same provider are evidence for distinct records.
+    if left_tmdb and right_tmdb:
+        return False
+    if left_imdb and right_imdb:
+        return False
+    return _metadata_same_movie(left, right)
+
+
+def search(
+    vec: np.ndarray,
+    filters: dict,
+    exclude: set[str],
+    k: int = 8,
+    excluded_movies: list[dict] | None = None,
+) -> list[dict]:
     ix = index()
     sims = ix.matrix @ vec
     out = []
+    seen = list(excluded_movies or [])
     for i in np.argsort(-sims):
         m = ix.metas[i]
         if m["id"] in exclude or not passes(m, filters):
             continue
+        if any(same_movie(m, other) for other in seen):
+            continue
         out.append({**m, "overview": ix.overviews[i], "score": float(sims[i])})
+        seen.append(out[-1])
         if len(out) == k:
             break
     return out
@@ -586,17 +749,40 @@ def _wants_web(f: dict, local: list, need: int) -> bool:
     return len(local) < need
 
 
-def gather(vec, filters: dict, locked: set[str], exclude: set[str], need: int, use_web: bool = True, k: int = 8):
+def gather(
+    vec,
+    filters: dict,
+    locked: set[str],
+    exclude: set[str],
+    need: int,
+    use_web: bool = True,
+    k: int = 8,
+    excluded_movies: list[dict] | None = None,
+):
     """Local + optional web candidates. Only unlocked SOFT filters are loosened.
     Returns (candidates, dropped_filters, used_web, web_note)."""
     f, dropped, note = dict(filters), [], ("off" if not use_web else "skipped")
+    excluded_movies = excluded_movies or []
     while True:
-        local = search(vec, f, exclude, k)
+        if excluded_movies:
+            local = search(vec, f, exclude, k, excluded_movies=excluded_movies)
+        else:
+            local = search(vec, f, exclude, k)
         cands = local
         if use_web and _wants_web(f, local, need):
             pool, note = web_ranked(vec, f, exclude | {c["id"] for c in local})
-            merged = {c["id"]: c for c in local + [w for w in pool if passes(w, f)]}
-            cands = sorted(merged.values(), key=lambda c: -c["score"])[:k]
+            web_candidates = [
+                w for w in pool
+                if passes(w, f) and not any(same_movie(w, excluded) for excluded in excluded_movies)
+            ]
+            merged = {c["id"]: c for c in local + web_candidates}
+            unique, seen = [], []
+            for candidate in merged.values():
+                if any(same_movie(candidate, previous) for previous in seen):
+                    continue
+                unique.append(candidate)
+                seen.append(candidate)
+            cands = sorted(unique, key=lambda c: -c["score"])[:k]
         if len(cands) >= need:
             break
         key = next((x for x in SOFT if x in f and x not in locked), None)
@@ -649,133 +835,157 @@ def mixed(text: str, lang: str, title: str) -> bool:
     return bool(TR_CHARS.search(t)) or sum(w in TR_STOP for w in words) >= 2
 
 
-
-GENRES_TR = {
-    "action": "aksiyon",
-    "adventure": "macera",
-    "animation": "animasyon",
-    "comedy": "komedi",
-    "crime": "suç",
-    "documentary": "belgesel",
-    "drama": "dram",
-    "family": "aile",
-    "fantasy": "fantastik",
-    "history": "tarih",
-    "horror": "korku",
-    "music": "müzik",
-    "mystery": "gizem",
-    "romance": "romantik",
-    "science fiction": "bilim kurgu",
-    "thriller": "gerilim",
-    "war": "savaş",
-    "western": "western",
-}
+def _canonical_genre(value: str) -> str:
+    normalized = norm_text(value)
+    for canonical, aliases in GENRE_ALIASES.items():
+        if normalized == norm_text(canonical) or any(
+            normalized == norm_text(alias) for alias in aliases
+        ):
+            return canonical
+    return value.strip()
 
 
-def template_why(p: dict, lang: str) -> str:
-    genres = split(p.get("genres"))[:2]
-    director = split(p.get("director"))[:1]
-    year = p.get("year")
+def _requested_genres(*texts: str) -> set[str]:
+    normalized_texts = [norm_text(part) for part in texts if part]
+    found = set()
+    for canonical, aliases in GENRE_ALIASES.items():
+        for term in (canonical, *aliases):
+            normalized = norm_text(term)
+            pattern = r"(?<!\w)" + re.escape(normalized).replace(r"\ ", r"\s+") + r"(?!\w)"
+            for part in normalized_texts:
+                for match in re.finditer(pattern, part):
+                    if canonical == "Family" and not (
+                        part.strip() in {"family", "aile"}
+                        or re.search(
+                            r"(?<!\w)(family[-\s]+(film|films|movie|movies|genre|friendly)|"
+                            r"aile\s+(film|filmi|filmleri|turu))(?!\w)",
+                            part,
+                        )
+                    ):
+                        continue
+                    before = part[max(0, match.start() - 48):match.start()]
+                    after = part[match.end():match.end() + 40]
+                    if re.search(
+                        r"(?:\bno\b|\bnot\b|\bwithout\b|\bexclude\w*\b|\bavoid\w*\b|"
+                        r"\bdon'?t\s+(?:want|like)\b|\bdo\s+not\s+(?:want|like)\b|"
+                        r"\bnot\s+interested\s+in\b)(?:\s+(?:a|an|any|genre|film|movie))*\s*$",
+                        before,
+                    ):
+                        continue
+                    if re.match(
+                        r"\s*(?:(?:film(?:i)?|movie)\s+)?(?:olmasin|istemiyorum|istemem|istemiyoruz|degil|yok|"
+                        r"is\s+not|isn'?t|does\s+not\s+fit)\b",
+                        after,
+                    ):
+                        continue
+                    found.add(canonical)
+                    break
+                if canonical in found:
+                    break
+            if canonical in found:
+                break
+    return found
+
+
+def _genre_label(value: str, lang: str) -> str:
+    canonical = _canonical_genre(value)
+    if lang == "Turkish":
+        return GENRE_TURKISH.get(canonical, value.strip())
+    return canonical
+
+
+def template_why(p: dict, lang: str, taste: str = "", said: str = "") -> str:
+    all_genres = [
+        genre for genre in split(p.get("genres"))
+        if norm_text(genre.strip()) not in {"?", "unknown", "n a"}
+    ]
+    actual_genres = {_canonical_genre(genre) for genre in all_genres}
+    requested_genres = _requested_genres(taste, said)
+    mismatch = bool(actual_genres and requested_genres and not actual_genres & requested_genres)
+    requested_text = " / ".join(
+        _genre_label(genre, lang) for genre in sorted(requested_genres)[:2]
+    )
+    matching_genres = [
+        genre for genre in all_genres if _canonical_genre(genre) in requested_genres
+    ]
+    displayed_genres = (matching_genres + [
+        genre for genre in all_genres if genre not in matching_genres
+    ])[:2]
+    genres = [_genre_label(genre, lang) for genre in displayed_genres]
+    genre_text = " / ".join(genres)
+    year = _year_number(p.get("year"))
+    year_text = str(year) if year is not None else ""
+    director = [
+        name for name in split(p.get("director"))
+        if norm_text(name.strip()) not in {"?", "unknown", "n a"}
+    ][:1]
 
     if lang == "Turkish":
-        translated = [
-            GENRES_TR[g.lower()]
-            for g in genres
-            if g.lower() in GENRES_TR
-        ]
-
-        genre_text = " ve ".join(translated)
-
-        base = f"{year} yapımı" if year else "Bir film"
-
-        if genre_text:
-            base += f", {genre_text} türünde bir film"
-        elif year:
-            base += " bir film"
-
+        if genre_text and year_text:
+            base = f"{year_text} yapımı {genre_text} türünde bir film"
+        elif genre_text:
+            base = f"{genre_text} türünde bir film"
+        elif year_text:
+            base = f"{year_text} yapımı bir film"
+        else:
+            base = "Mevcut eşleşmeler arasından seçilen bir film"
         if director:
             base += f"; yönetmeni {director[0]}"
-
+        if mismatch:
+            base += f"; {requested_text} isteğinle eşleşmiyor"
         return base + "."
 
-    genre_text = " and ".join(g.lower() for g in genres)
-
-    base = f"A {genre_text} film" if genre_text else "A film"
-
-    if year:
-        base += f" from {year}"
-
+    if genre_text:
+        base = f"A {genre_text.lower()} film"
+    elif year_text:
+        base = "A film"
+    else:
+        base = "A film from the available matches"
+    if year_text:
+        base += f" from {year_text}"
     if director:
         base += f", directed by {director[0]}"
-
+    if mismatch:
+        base += f"; it does not match your {requested_text.lower()} request"
     return base + "."
 
-def valid_explanation(text: str, lang: str, film: dict) -> bool:
-    if not isinstance(text, str):
-        return False
 
-    text = text.strip()
+def _intro_for_picks(picks: list[dict], lang: str) -> str:
+    entries = []
+    for pick in picks:
+        title = str(pick.get("title") or "").strip()
+        if not title:
+            continue
 
-    # Empty or excessively long explanation
-    if not text or len(text) > 250:
-        return False
+        details = [title]
+        year = _year_number(pick.get("year"))
+        if year is not None:
+            details[0] += f" ({year})"
 
-    # Incomplete sentence
-    if not text.endswith((".", "!", "?")):
-        return False
+        genres = [
+            _genre_label(genre, lang)
+            for genre in split(pick.get("genres"))
+            if norm_text(genre.strip()) not in {"?", "unknown", "n a"}
+        ][:2]
+        director = [
+            name for name in split(pick.get("director"))
+            if norm_text(name.strip()) not in {"?", "unknown", "n a"}
+        ][:1]
 
-    if text.endswith(("...", "…")):
-        return False
+        if genres:
+            details.append(" / ".join(genres))
+        if director:
+            if lang == "Turkish":
+                details.append(f"yönetmen: {director[0]}")
+            else:
+                details.append(f"directed by {director[0]}")
+        entries.append(" — ".join(details))
 
-    # Invalid or placeholder content
-    if text.rstrip(".!?").lower() in {"none", "null", "n/a", "unknown"}:
-        return False
-
-    # Mixed languages
-    if mixed(text, lang, film.get("title", "")):
-        return False
-
-    # Check explicit metadata claims conservatively.
-    clean = norm_text(text)
-    title = norm_text(film.get("title", ""))
-    if title:
-        clean = re.sub(re.escape(title), " ", clean)
-    years = re.findall(r"\b(?:19|20)\d{2}\b", clean)
-    if years and (not film.get("year") or any(int(y) != int(film["year"]) for y in years)):
-        return False
-
-    genres = {norm_text(g) for g in split(film.get("genres"))}
-    for en, tr in GENRES_TR.items():
-        aliases = {norm_text(en), norm_text(tr)}
-        if any(re.search(r"\b" + re.escape(alias) + r"\b", clean) for alias in aliases):
-            if norm_text(en) not in genres:
-                return False
-
-    for value in re.findall(r"\b(\d+)\s*[- ]?\s*(?:minutes?|mins?|dakika|dk)\b", clean):
-        if not film.get("runtime") or int(value) != film["runtime"]:
-            return False
-
-    for value in re.findall(r"\b(\d+(?:[.,]\d+)?)\s*/\s*10\b", clean):
-        if not film.get("rating") or abs(float(value.replace(",", ".")) - film["rating"]) > 0.05:
-            return False
-
-    # Explicit cast/director claims are replaced with trusted metadata.
-    # Free-form plot statements cannot be fully verified by these checks.
-    if re.search(r"\b(?:directed by|director|starring|stars|cast|yonetmen\w*|basrol\w*|oyuncu\w*)\b", clean):
-        return False
-
-    return True
-
-
-def valid_intro(text: str, lang: str) -> bool:
-    return bool(
-        isinstance(text, str) and text.strip()
-        and len(text.split()) <= 8 and len(text) <= 100
-        and text.endswith((".", "!", "?", ":"))
-        and not text.endswith(("...", "…"))
-        and text.strip().rstrip(".!?:").lower() not in {"none", "null", "unknown", "n/a"}
-        and not mixed(text, lang, "")
-    )
+    if not entries:
+        return INTRO.get(lang, INTRO["English"])
+    if lang == "Turkish":
+        return "Bu akşam için seçtiklerim: " + " | ".join(entries) + "."
+    return "Tonight's picks: " + " | ".join(entries) + "."
 
 
 def choose(taste: str, said: str, cands: list[dict], model: str, lang: str, count: int = 3):
@@ -787,7 +997,7 @@ def choose(taste: str, said: str, cands: list[dict], model: str, lang: str, coun
     prompt = (CHOOSE_PROMPT.replace("<<SAID>>", said or taste).replace("<<TASTE>>", taste)
               .replace("<<CANDIDATES>>", "\n".join(_line(c) for c in cands))
               .replace("<<COUNT>>", str(count)).replace("<<LANG>>", lang))
-    intro, picks = "", []
+    picks = []
     try:
         out = _ollama_client.chat(
             model=model, messages=[{"role": "user", "content": prompt}], format="json", keep_alive=KEEP_ALIVE,
@@ -797,61 +1007,40 @@ def choose(taste: str, said: str, cands: list[dict], model: str, lang: str, coun
                 "num_predict": 80 + 60 * count,
             },
         )
-       
+
         data = json.loads(out["message"]["content"])
 
         if not isinstance(data, dict):
             raise ValueError("Invalid AI response format")
 
-        raw_intro = data.get("intro", "")
-        intro = raw_intro.strip() if isinstance(raw_intro, str) else ""
-
         raw_picks = data.get("picks", [])
-
         if not isinstance(raw_picks, list):
             raw_picks = []
-
-        selected_ids = set()
 
         for p in raw_picks:
             if len(picks) >= count:
                 break
-
             if not isinstance(p, dict):
                 continue
-
             pid = p.get("id")
-
-            if not isinstance(pid, str):
+            if not isinstance(pid, str) or pid not in by_id:
                 continue
-
-            if pid not in by_id or pid in selected_ids:
+            if any(same_movie(by_id[pid], chosen) for chosen in picks):
                 continue
-
-            why = p.get("why", "")
-            why = why.strip() if isinstance(why, str) else ""
-
-            picks.append({
-                **by_id[pid],
-                "why": why,
-            })
-
-            selected_ids.add(pid)
+            picks.append({**by_id[pid], "why": ""})
     except Exception as err:  # noqa: BLE001
         print(f"[choose] LLM step failed: {err}")
     for c in cands:  # top up from the ranking
         if len(picks) >= count:
             break
-        if c["id"] not in {x["id"] for x in picks}:
+        if not any(same_movie(c, chosen) for chosen in picks):
             picks.append({**c, "why": ""})
     for p in picks:
-        if not valid_explanation(p.get("why", ""), lang, p):
-            p["why"] = template_why(p, lang)
-
-        p["synopsis"] = first_sentences(p.get("overview") or "")
-    if not valid_intro(intro, lang):
-        intro = INTRO.get(lang, INTRO["English"])
-    return intro, picks[:count]
+        # Keep explanations deterministic and grounded in candidate metadata.
+        p["why"] = template_why(p, lang, taste, said)
+        p["synopsis"] = first_sentences(p.get("overview") or "")  # original text: accurate by construction
+    selected = picks[:count]
+    return _intro_for_picks(selected, lang), selected
 
 
 # ---------- cards, ratings ----------

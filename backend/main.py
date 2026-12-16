@@ -15,7 +15,7 @@ import chat
 import db
 import recommender as rec
 import vibes
-from config import EMBED_MODEL, KEEP_ALIVE, OMDB_API_KEY, TMDB_API_KEY
+from config import EMBED_MODEL, KEEP_ALIVE, OMDB_API_KEY
 
 app = FastAPI(title="Pigeon Brothers Studio")
 app.add_middleware(
@@ -61,6 +61,7 @@ class RecommendIn(BaseModel):
     archetype: str = ""
     fast_swap: bool = False
 
+
 class ChatIn(BaseModel):
     action: str = "answer"         # start | answer | refine | pick
     text: str = ""
@@ -77,6 +78,7 @@ class FeedbackIn(BaseModel):
     action: str                    # watchlist | unwatchlist | watched | unwatched | dislike | swap
     card: dict | None = None
 
+
 class ChatSaveIn(BaseModel):
     title: str = "New chat"
     payload: dict
@@ -92,8 +94,12 @@ def health():
         n, certs = rec.index_size(), rec.has_certs()
     except Exception:  # noqa: BLE001
         n, certs = 0, False
+    try:
+        web_reason = rec.web_status()
+    except Exception:  # noqa: BLE001
+        web_reason = "offline"
     return {"model": rec.pick_model(), "titles": n, "has_certs": certs,
-            "web_ready": bool(TMDB_API_KEY) and rec.is_online()}
+            "web_ready": web_reason == "ok", "web_reason": web_reason}
 
 
 @app.get("/api/models")
@@ -192,14 +198,13 @@ def recommend(body: RecommendIn):
 
     soft, locked = active(body.filters), active(body.locked)
     filters = {**soft, **locked}
-   
 
     # Preserve all explicitly requested user filters.
     locked_keys = set(locked) | set(soft)
 
     archetype, said = body.archetype, body.said
     lang = body.lang or rec.detect_lang(said or body.text) or "English"
-   
+
     if body.mode == "watched":
         entries = db.items("watched")
         vec, names = rec.watched_vector(entries) if entries else (None, [])
@@ -252,13 +257,25 @@ def recommend(body: RecommendIn):
         print(f"[PERF] Embedding: {time.perf_counter() - t:.2f}s", flush=True)
 
     exclude = set(body.exclude_ids) | db.excluded_ids()
+    excluded_movies_fn = getattr(db, "excluded_movies", None)
+    excluded_movies = excluded_movies_fn() if callable(excluded_movies_fn) else []
     try:
         t = time.perf_counter()
 
-        cands, dropped, used_web, web_note = rec.gather(
+        gather_args = (
             vec, filters, locked_keys, exclude, body.count,
-            body.web, k=max(8, body.count * 2)
+            body.web,
         )
+        if excluded_movies:
+            cands, dropped, used_web, web_note = rec.gather(
+                *gather_args,
+                k=max(8, body.count * 2),
+                excluded_movies=excluded_movies,
+            )
+        else:
+            cands, dropped, used_web, web_note = rec.gather(
+                *gather_args, k=max(8, body.count * 2)
+            )
 
         print(f"[PERF] Film search: {time.perf_counter() - t:.2f}s", flush=True)
         print(f"[PERF] Candidates: {len(cands)}", flush=True)
@@ -268,13 +285,13 @@ def recommend(body: RecommendIn):
     except Exception as err:  # noqa: BLE001
         raise HTTPException(503, f"Film index not ready: run python ingest.py ({err})") from err
     if not cands:
-          raise HTTPException(
-            status_code=404,
-            detail={
-                "code": "NO_MATCH",
-                "web": web_note
-            }
-        )
+        raise HTTPException(404, {
+            "code": "NO_MATCH",
+            "web": web_note,
+            "relaxed": bool(dropped),
+            "dropped": dropped,
+        })
+
     if body.fast_swap:
         intro = ""
         picks = []
@@ -364,6 +381,7 @@ def watchlist():
 @app.get("/api/watched")
 def watched():
     return rec.cards_from_entries(db.items("watched"))
+
 
 # ---- Chat history endpoints ----
 
