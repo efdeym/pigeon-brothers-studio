@@ -14,6 +14,7 @@ def load_chat():
     chromadb = types.ModuleType("chromadb")
     chromadb.PersistentClient = lambda **kwargs: object()
     ollama = types.ModuleType("ollama")
+    ollama.Client = lambda: types.SimpleNamespace(close=lambda: None)
     config = types.ModuleType("config")
     config.CHAT_MODELS = ()
     config.CHROMA_DIR = "unused-test-index"
@@ -101,7 +102,7 @@ class ChatFilterTests(unittest.TestCase):
                 "min_year": 2011, "country": "JP", "genres": ["Horror"],
             },
             "Türkiye yapımı romantik komedi.": {
-                "country": "TR", "genres": ["Comedy", "Romance"],
+                "country": "TR", "genres": ["Comedy", "Romance"], "genres_all": True,
             },
             "Amerikan bilim kurgu filmleri.": {
                 "country": "US", "genres": ["Science Fiction"],
@@ -125,12 +126,11 @@ class ChatFilterTests(unittest.TestCase):
                     chat.parse_text(phrase, GENRES)["filters"],
                 )
 
-    def test_french_language_word_requires_explicit_country_context(self):
-        self.assertNotIn("country", chat.parse_text("Fransızca konuşulan film", GENRES)["filters"])
-        self.assertEqual("FR", chat.parse_text("Fransızca yapımı film", GENRES)["filters"]["country"])
-        self.assertNotIn(
-            "country", chat.parse_text("Fransızca film istiyorum, ülke fark etmez", GENRES)["filters"]
-        )
+    def test_language_preferences_do_not_become_country_filters(self):
+        for phrase in ("Fransızca konuşulan film", "Fransızca yapımı film", "Turkish-language film"):
+            with self.subTest(phrase=phrase):
+                self.assertNotIn("country", chat.parse_text(phrase, GENRES)["filters"])
+        self.assertEqual("FR", chat.parse_text("Fransız filmi istiyorum", GENRES)["filters"]["country"])
 
     def test_turkish_inflected_genres_keep_negation_as_exclusion(self):
         self.assertEqual(
@@ -166,7 +166,7 @@ class ChatFilterTests(unittest.TestCase):
                 "min_year": 2011, "country": "JP", "genres": ["Horror"],
             },
             "Türkiye yapımı romantik komedi.": {
-                "country": "TR", "genres": ["Comedy", "Romance"],
+                "country": "TR", "genres": ["Comedy", "Romance"], "genres_all": True,
             },
             "Amerikan bilim kurgu filmleri.": {
                 "country": "US", "genres": ["Science Fiction"],
@@ -203,6 +203,70 @@ class ChatFilterTests(unittest.TestCase):
             },
             merged,
         )
+
+    def test_holiday_theme_survives_each_skipped_chat_question(self):
+        phrase = "Romantik komedi, yılbaşı temalı"
+        result = chat.run("start", phrase, "", {}, "Turkish", {}, "normal")
+        self.assertIn("yılbaşı / Noel teması olsun", result["reply"])
+        for slot in ("age", "person", "era", "country"):
+            with self.subTest(slot=slot):
+                self.assertEqual(slot, result["state"]["slot"])
+                result = chat.run("answer", "", "skip", result["state"], "Turkish", {}, "normal")
+
+        self.assertTrue(result["ready"])
+        self.assertEqual(["Comedy", "Romance"], result["filters"]["genres"])
+        self.assertTrue(result["filters"]["genres_all"])
+        self.assertEqual(["yilbasi"], result["filters"]["required_themes"])
+        self.assertNotIn("country", result["filters"])
+
+    def test_holiday_phrases_parse_as_required_theme_and_all_genres(self):
+        for phrase in (
+            "Romantik komedi, yılbaşı temalı",
+            "Romantik komedi, Noel",
+            "Romantik komedi, Christmas",
+            "Romantik komedi, New Year's Eve",
+        ):
+            with self.subTest(phrase=phrase):
+                filters = chat.parse_text(phrase, GENRES)["filters"]
+                self.assertEqual(["Comedy", "Romance"], filters["genres"])
+                self.assertTrue(filters["genres_all"])
+                self.assertEqual(["yilbasi"], filters["required_themes"])
+                self.assertNotIn("country", filters)
+
+    def test_user_can_remove_a_previously_required_holiday_theme(self):
+        merged = chat.merge(
+            {"required_themes": ["yilbasi"]},
+            chat.parse_text("Yılbaşı teması olmasın", GENRES)["filters"],
+        )
+        self.assertNotIn("required_themes", merged)
+        self.assertEqual(["yilbasi"], merged["exclude_themes"])
+
+    def test_superhero_request_replaces_stale_holiday_filter_and_context(self):
+        state = chat.new_state("normal")
+        state["filters"] = {
+            "genres": ["Comedy", "Romance"],
+            "genres_all": True,
+            "required_themes": ["yilbasi"],
+        }
+        state["moods"] = ["a Christmas holiday story", "romantik komedi, yılbaşı temalı"]
+        state["said"] = ["romantik komedi, yılbaşı temalı"]
+
+        result = chat.run(
+            "refine", "Süperkahraman filmi öner", "", state, "Turkish", {}, "normal"
+        )
+
+        self.assertEqual(["superkahraman"], result["filters"]["required_themes"])
+        self.assertNotIn("yilbasi", result["filters"]["required_themes"])
+        self.assertNotIn("christmas", result["taste"].lower())
+        self.assertNotIn("yılbaşı", result["said"].lower())
+
+    def test_superhero_theme_accepts_turkish_and_english_spellings(self):
+        for phrase in ("süperkahraman filmi", "süper kahraman filmi", "superhero movie", "super hero movie"):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(
+                    ["superkahraman"],
+                    chat.parse_text(phrase, GENRES)["filters"]["required_themes"],
+                )
 
     def test_actor_input_becomes_person_filter(self):
         with patch.object(chat.rec, "people_search", return_value=["Meryl Streep"]):
@@ -332,7 +396,7 @@ class ChatFilterTests(unittest.TestCase):
         self.assertIn("2001 ve sonrası", result["reply"])
         self.assertIn("Japonya", result["reply"])
 
-    def test_ui_filter_is_not_in_chat_filter_response_or_acknowledgment(self):
+    def test_ui_filters_remain_active_without_being_acknowledged_as_chat_input(self):
         state = state_for("mood")
         result = chat.run(
             "refine",
@@ -343,7 +407,7 @@ class ChatFilterTests(unittest.TestCase):
             {"min_year": 2000},
             "normal",
         )
-        self.assertEqual({"country": "JP"}, result["filters"])
+        self.assertEqual({"min_year": 2000, "country": "JP"}, result["filters"])
         self.assertNotIn("2000", result["reply"])
 
     def test_all_skip_phrases_are_not_saved_in_mood_loved_or_person_slots(self):
@@ -537,6 +601,20 @@ class ChatFilterTests(unittest.TestCase):
         jinn_adjective = chat.parse_text("Cinli film istemiyorum", GENRES)["filters"]
         self.assertEqual(["cin"], jinn_adjective.get("exclude_themes"))
         self.assertNotIn("country", jinn_adjective)
+
+    def test_romantic_comedy_with_new_year_theme_does_not_raise(self):
+        phrase = "ben romantik komedi olup hem de yılbaşı teması olsun istiyorum"
+        parsed = chat.parse_text(phrase, GENRES)
+        result = chat.run("start", phrase, "", {}, "Turkish", {}, "normal")
+
+        self.assertEqual(["Comedy", "Romance"], parsed["filters"]["genres"])
+        self.assertNotIn("Horror", parsed["filters"]["genres"])
+        self.assertEqual(["yilbasi"], parsed["filters"]["required_themes"])
+        self.assertEqual(["Comedy", "Romance"], result["filters"]["genres"])
+        self.assertTrue(result["filters"]["genres_all"])
+        self.assertEqual(["yilbasi"], result["filters"]["required_themes"])
+        self.assertIn("Komedi + Romantik", result["reply"])
+        self.assertNotIn("Korku", result["reply"])
 
     def test_english_and_turkish_genre_negation_stays_an_exclusion(self):
         self.assertEqual(["Animation"], chat.parse_text("No animation", GENRES)["filters"]["exclude_genres"])

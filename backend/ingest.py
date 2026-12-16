@@ -158,6 +158,7 @@ def main() -> None:
                     "year": int(r.year),
                     "type": r.type,
                     "genres": r.genres,
+                    "keywords": r.keywords,
                     "rating": float(r.rating),
                     "runtime": int(r.runtime),
                     "director": r.director,

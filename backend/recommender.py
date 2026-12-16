@@ -45,6 +45,7 @@ HARD = {
     "person",
     "exclude_genres",
     "exclude_themes",
+    "required_themes",
     "min_rating",
     "max_runtime",
 }
@@ -87,11 +88,38 @@ THEMES = {
     "ruh": (r"\bruh(?!\s*hal)\w*", _GHOST),
     "hayalet": (r"\bhayalet\w*|\bghosts?\b", _GHOST),
     "iblis": (r"\b(iblis\w*|seytan\w*|demons?|devil)\b", _DEMON),
-    "zombi": (r"\b(zombi\w*|zombies?)\b", r"\bzombi\w*"),
+    "zombi": (r"\b(zombi\w*|zombies?)\b", r"\b(zombi\w*|zombies?)\b"),
     "vampir": (r"\b(vampir\w*|vampires?)\b", r"\bvampir\w*"),
     "cadi": (r"\b(cadi\w*|witch\w*)\b", r"\b(witch\w*|cadi\w*)"),
     "dogaustu": (r"\b(dogaustu\w*|paranormal|supernatural)\b",
-                 r"\b(paranormal|supernatural|ghosts?|spirits?|haunt\w*|possess\w*|demons?|exorcis\w*)\b"),
+             r"\b(paranormal|supernatural|ghosts?|spirits?|haunt\w*|possess\w*|demons?|exorcis\w*)\b"),
+    "yilbasi": (r"\b(yilbasi\w*|christmas|xmas|new\s*year\w*|noel\w*)\b",
+            r"\b(christmas|xmas|santa|new year\w*|noel)\b"),
+    "superkahraman": (
+        r"\b(super[\s-]*hero(?:es|s)?|super[\s-]*kahraman\w*)\b",
+        r"\bsuper[\s-]*hero(?:es|s)?\b|\bsuper[\s-]*kahraman\w*\b",
+    ),
+    "arkadaslik": (r"\b(arkadas\w*|friendship|friends?)\b",
+                   r"\b(friends?|friendship|best friends?|buddy|buddies|pals?)\b"),
+    "uzay": (r"\b(uzay\w*|outer\s*space|space|astronaut\w*)\b",
+             r"\b(outer space|spaceships?|spacecraft|space station|astronauts?|galax\w+|interstellar|planets?)\b"),
+    "gore": (r"\b(kanli\w*|gore|gory|bloody|splatter)\b",
+             r"\b(gore|gory|bloody|blood|splatter|slasher|massacre|mutilat\w*|brutal\w*)\b"),
+}
+
+# Tema seçilince embedding sorgusuna eklenecek İngilizce zevk cümlesi
+THEME_TASTE = {
+    "yilbasi": "a Christmas holiday story",
+    "superkahraman": "a superhero story",
+    "arkadaslik": "a story about friendship",
+    "uzay": "a story set in outer space",
+    "zombi": "a zombie story",
+    "vampir": "a vampire story",
+}
+# Temanın tipik türü (çelişki uyarısı için)
+THEME_GENRE = {
+    "uzay": "Science Fiction", "zombi": "Horror", "vampir": "Horror",
+    "iblis": "Horror", "ruh": "Horror", "hayalet": "Horror", "cin": "Horror",
 }
 
 COUNTRY_NAMES = {
@@ -360,6 +388,42 @@ def genre_maps() -> tuple[dict, dict]:
     return _genres
 
 
+def _keyword_name(value: str) -> str:
+    value = norm_text(value).replace("'", "").replace("’", "")
+    return re.sub(r"[^a-z0-9]+", " ", value).strip()
+
+
+@lru_cache(maxsize=1)
+def _holiday_keyword_ids() -> tuple[str, str]:
+    queries = (
+        ("christmas", {"christmas"}),
+        ("new year's eve", {"new years eve"}),
+    )
+    ids = []
+    for query, exact_names in queries:
+        results = tmdb_get("/search/keyword", query=query).get("results", [])
+        keyword = next(
+            (item for item in results if _keyword_name(item.get("name", "")) in exact_names),
+            None,
+        )
+        if not keyword or keyword.get("id") is None:
+            raise RuntimeError(f"TMDB holiday keyword not found: {query}")
+        ids.append(str(keyword["id"]))
+    return ids[0], ids[1]
+
+
+@lru_cache(maxsize=1)
+def _superhero_keyword_id() -> str:
+    results = tmdb_get("/search/keyword", query="superhero").get("results", [])
+    keyword = next(
+        (item for item in results if _keyword_name(item.get("name", "")) in {"superhero", "superheroes"}),
+        None,
+    )
+    if not keyword or keyword.get("id") is None:
+        raise RuntimeError("TMDB superhero keyword not found")
+    return str(keyword["id"])
+
+
 def embed_docs(texts: list[str]) -> np.ndarray:
     arr = np.asarray(
         _ollama_client.embed(model=EMBED_MODEL, input=[f"search_document: {t}" for t in texts], keep_alive=KEEP_ALIVE)["embeddings"],
@@ -398,7 +462,7 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
         inc = [str(by_name[g.lower()]) for g in f.get("genres", []) if g.lower() in by_name]
         exc = [str(by_name[g.lower()]) for g in f.get("exclude_genres", []) if g.lower() in by_name]
         if inc:
-            p["with_genres"] = "|".join(inc)
+            p["with_genres"] = ("," if f.get("genres_all") else "|").join(inc)
         if exc:
             p["without_genres"] = ",".join(exc)
         if f.get("max_runtime"):
@@ -413,6 +477,19 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
             if not found:
                 return [], "ok"
             p["with_people"] = str(found[0]["id"])
+        required_themes = set(f.get("required_themes", []))
+        keyword_groups = []
+        if "yilbasi" in required_themes:
+            keyword_groups.append(_holiday_keyword_ids())
+        if "superkahraman" in required_themes:
+            keyword_groups.append((_superhero_keyword_id(),))
+        if keyword_groups:
+            p["with_keywords"] = ",".join("|".join(group) for group in keyword_groups)
+        print(
+            "[FILTERS] TMDB /discover/movie "
+            + json.dumps(p, ensure_ascii=False, sort_keys=True),
+            flush=True,
+        )
         out = []
         for page in (1, 2):
             data = tmdb_get("/discover/movie", page=page, **p)
@@ -441,6 +518,10 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
                     "countries": f.get("country", ""), "country_names": country_name(f["country"]) if f.get("country") else "",
                     "overview": ov if len(ov) > 40 else "No English synopsis available.",
                     "_emb": ov if len(ov) > 40 else "", "imdb_id": "", "cert": "", "source": "web",
+                    "_matched_themes": [
+                        theme for theme in ("yilbasi", "superkahraman")
+                        if theme in required_themes
+                    ],
                 })
             if page >= data.get("total_pages", 1):
                 break
@@ -588,15 +669,37 @@ def passes(m: dict, f: dict) -> bool:
         if rating is None or not 0 <= rating <= 10 or min_rating is None or rating < min_rating:
             return False
     genres = {g.lower() for g in split(m.get("genres"))}
-    if f.get("genres") and not genres & {g.lower() for g in f["genres"]}:
-        return False
+    wanted = {g.lower() for g in f.get("genres", [])}
+    if wanted:
+        if f.get("genres_all"):
+            if not wanted <= genres:      # "hem korku hem komedi": hepsi şart
+                return False
+        elif not genres & wanted:         # varsayılan: biri yeter
+            return False
     if f.get("exclude_genres") and genres & {g.lower() for g in f["exclude_genres"]}:
         return False
-    themes = f.get("exclude_themes")
-    if themes:
-        txt = m.get("_o") or norm_text(m.get("overview", ""))
-        if any(re.search(THEMES[t][1], txt) for t in themes if t in THEMES):
-            return False
+
+    txt = norm_text(" ".join(filter(None, (
+        str(m.get("keywords") or ""),
+        str(m.get("_o") or ""),
+        str(m.get("overview") or ""),
+    ))))
+
+    required_themes = f.get("required_themes", [])
+    matched_themes = set(m.get("_matched_themes", []))
+    if required_themes and not all(
+        theme in matched_themes
+        or (theme in THEMES and re.search(THEMES[theme][1], txt))
+        for theme in required_themes
+    ):
+        return False
+
+    excluded_themes = f.get("exclude_themes", [])
+    if excluded_themes and any(
+        t in THEMES and re.search(THEMES[t][1], txt) for t in excluded_themes
+    ):
+        return False
+
     if web:  # country, person and age rating were already applied by TMDB
         return True
     if f.get("country") and f["country"] not in split(m.get("countries")):
@@ -746,7 +849,7 @@ def search(
 
 
 def _wants_web(f: dict, local: list, need: int) -> bool:
-    return len(local) < need
+    return bool(f.get("country") or f.get("required_themes")) or len(local) < need
 
 
 def gather(
@@ -764,6 +867,11 @@ def gather(
     f, dropped, note = dict(filters), [], ("off" if not use_web else "skipped")
     excluded_movies = excluded_movies or []
     while True:
+        print(
+            "[FILTERS] local catalog search "
+            + json.dumps(f, ensure_ascii=False, sort_keys=True),
+            flush=True,
+        )
         if excluded_movies:
             local = search(vec, f, exclude, k, excluded_movies=excluded_movies)
         else:

@@ -291,8 +291,40 @@ const setYears = (a?: number, b?: number) => {
   /** Turns an error into a chat message that says WHY nothing was found. */
   const explain = (e: unknown, active: Filters): { text: string; chips?: Chip[] } => {
     const d = e instanceof ApiError && e.detail && typeof e.detail === "object"
-      ? (e.detail as { code?: string; web?: string; relaxed?: boolean; dropped?: string[] })
+      ? (e.detail as {
+        code?: string;
+        web?: string;
+        relaxed?: boolean;
+        dropped?: string[];
+        required_themes?: string[];
+        relaxable?: string[];
+      })
       : null;
+    if (d?.code === "THEME_NO_MATCH") {
+      const themes = (d.required_themes ?? []).map((theme) =>
+        theme === "yilbasi" ? tr("Christmas / New Year's", "Yılbaşı / Noel") : theme
+      );
+      const relaxableLabels: Record<string, [string, string]> = {
+        genres: ["genre", "tür"],
+        min_year: ["release year", "yıl"],
+        max_year: ["release year", "yıl"],
+        country: ["country", "ülke"],
+        max_cert: ["age rating", "yaş sınırı"],
+        max_runtime: ["runtime", "süre"],
+        min_rating: ["rating", "puan"],
+        person: ["actor/director", "oyuncu/yönetmen"],
+      };
+      const options = [...new Set(d.relaxable ?? [])]
+        .map((key) => relaxableLabels[key] ? tr(...relaxableLabels[key]) : key)
+        .join(", ");
+      const theme = themes.join(", ") || tr("holiday", "yılbaşı");
+      return {
+        text: tr(
+          `I couldn't find a film matching the ${theme} theme. Which filter should I relax while keeping the theme? ${options}.`,
+          `${theme} temalı uygun film bulamadım. Temayı koruyarak hangi filtreyi gevşetelim? ${options}.`,
+        ),
+      };
+    }
     if (d?.code === "NO_MATCH") {
       const w = d.web ?? "";
       const dropped = Array.isArray(d.dropped) ? d.dropped : [];

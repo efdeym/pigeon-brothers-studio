@@ -124,6 +124,7 @@ python fetch_extras.py
 ```
 
 - `ingest.py` builds the searchable index.
+- Re-run `python ingest.py` after updating the index metadata/schema; theme matching uses indexed keywords as well as overviews.
 - `fetch_extras.py` downloads posters, IMDb ids and **age ratings** (needs the TMDB key). Without age ratings the "Family" filter is very strict.
 
 ### Step 8: Install the front end

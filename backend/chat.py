@@ -118,8 +118,8 @@ MOOD_GENRES = {
 }
 
 # ---------- rule-based understanding (accent-free words) ----------
-NEG = {"olmasin", "degil", "istemiyorum", "istemem", "sevmem", "sevmiyorum", "haric", "no", "not",
-       "without", "except", "avoid", "dont"}
+NEG = {"olmasin", "olmayan", "olmadan", "olmaz", "degil", "istemiyorum", "istemem", "sevmem",
+       "sevmiyorum", "haric", "no", "not", "without", "except", "avoid", "dont"}
 GENRE_WORDS = {
     "comedy": "Comedy", "komedi": "Comedy", "drama": "Drama", "dram": "Drama", "thriller": "Thriller",
     "gerilim": "Thriller", "bilim kurgu": "Science Fiction", "science fiction": "Science Fiction",
@@ -315,15 +315,23 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
     inc -= exc
     if inc:
         f["genres"] = sorted(inc)
+        if len(inc) >= 2 and not re.search(r"\b(veya|or)\b|ya\s+da", n):
+            f["genres_all"] = True
     if exc:
         f["exclude_genres"] = sorted(exc)
 
-    exc_themes = set()
-    for key, (urx, _) in rec.THEMES.items():
-        for m in re.finditer(urx, n):
-            i = len(re.findall(r"[\w+'-]+", n[: m.start()]))
-            if NEG & set(tokens[max(0, i - 2): i + 6]):
-                exc_themes.add(key)
+    # Temalar CÜMLECİK bazında taranır; negasyon yan cümleciğe sızmaz
+    inc_themes, exc_themes = set(), set()
+    for clause in clauses:
+        clause_tokens = re.findall(r"[\w+'-]+", clause)
+        for key, (urx, _) in rec.THEMES.items():
+            for m in re.finditer(urx, clause):
+                i = len(re.findall(r"[\w+'-]+", clause[: m.start()]))
+                window = clause_tokens[max(0, i - 2): i + len(m.group(0).split()) + 3]
+                (exc_themes if NEG & set(window) else inc_themes).add(key)
+    inc_themes -= exc_themes
+    if inc_themes:
+        f["required_themes"] = sorted(inc_themes)
     if exc_themes:
         f["exclude_themes"] = sorted(exc_themes)
 
@@ -450,15 +458,6 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
     words = set(tokens)
     if re.search(r"(?<!\w)çin(?!\w)", text.casefold()):
         f["country"] = "CN"
-    if "fransizca" in words:
-        country_context = bool(re.search(
-            r"\bfransizca\s+(?:yapim\w*|ulke\w*|country)\b|\b(?:ulke|country)\s*[:=]\s*fransizca\b",
-            n,
-        ))
-        language_context = bool(re.search(r"\b(?:dil\w*|konus\w*|language|spoken)\b", n))
-        if country_context and not language_context:
-            f.setdefault("country", "FR")
-
     country_text = n
 
     # English: American movies instead of Turkish movies.
@@ -477,6 +476,15 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
             before = country_text[:match.start()]
             after = country_text[match.end():]
 
+            if (re.search(r"\b(?:language|spoken|speaking)\s+(?:in\s+)?$|\b(?:dil\w*|konus\w*)\s*$", before)
+                    or re.match(r"\s*[- ]*(?:language|spoken|speaking)\b|\s*(?:dil\w*|konus\w*)\b", after)):
+                continue
+            if (word in {"turkish", "french", "korean", "japanese", "british", "american",
+                         "german", "italian", "spanish", "indian", "chinese"}
+                    and re.search(r"\bin\s*$", before)
+                    and re.match(r"\s*(?:film|films|movie|movies)\b", after)):
+                continue
+
             # Ignore explicitly rejected countries.
             if re.search(r"\b(?:no|not|without|except|avoid)\s*$", before):
                 continue
@@ -490,7 +498,8 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
         f["country"] = country_matches[-1][1]
 
     key_slot = {"max_cert": "age", "genres": "genre", "exclude_genres": "genre", "min_year": "era",
-                "max_year": "era", "country": "country", "min_rating": "extra"}
+                "max_year": "era", "country": "country", "min_rating": "extra",
+                "required_themes": "extra"}
     hits |= {key_slot[k] for k in f if k in key_slot}
     if moods:
         hits.add("mood")
@@ -502,11 +511,25 @@ def merge(base: dict, new: dict) -> dict:
     out = dict(base)
 
     for k, v in new.items():
-        out[k] = (
-            sorted(set(out.get(k, [])) | set(v))
-            if k in ("genres", "exclude_genres", "exclude_themes")
-            else v
-        )
+        if k == "required_themes":
+            out[k] = sorted(set(v))
+        elif k in ("genres", "exclude_genres", "exclude_themes"):
+            out[k] = sorted(set(out.get(k, [])) | set(v))
+        else:
+            out[k] = v
+
+    required_themes = set(out.get("required_themes", []))
+    excluded_themes = set(out.get("exclude_themes", []))
+    required_themes -= set(new.get("exclude_themes", []))
+    excluded_themes -= set(new.get("required_themes", []))
+    if required_themes:
+        out["required_themes"] = sorted(required_themes)
+    else:
+        out.pop("required_themes", None)
+    if excluded_themes:
+        out["exclude_themes"] = sorted(excluded_themes)
+    else:
+        out.pop("exclude_themes", None)
 
     # Resolve conflicting year filters.
     min_year = out.get("min_year")
@@ -555,12 +578,24 @@ def describe(new: dict, old: dict, tr: bool, unsupported=None, rating_source=Non
     if ch("max_cert"):
         parts.append(f"yaş sınırı en fazla {new['max_cert']}" if tr else f"age rating up to {new['max_cert']}")
     if ch("genres"):
-        parts.append(("tür: " if tr else "genre: ") + _g(new["genres"], tr))
+        sep = " + " if new.get("genres_all") else ", "
+        names = sep.join((GENRE_TR.get(x, x) if tr else x) for x in new["genres"])
+        parts.append(("tür: " if tr else "genre: ") + names)
     if ch("exclude_genres"):
         parts.append(f"{_g(new['exclude_genres'], tr)} olmasın" if tr else f"no {_g(new['exclude_genres'], tr)}")
     if ch("exclude_themes"):
         names = ", ".join(new["exclude_themes"])
         parts.append(f"şunlar olmasın: {names}" if tr else f"no: {names}")
+    if ch("required_themes"):
+        names = {
+            "yilbasi": "yılbaşı / Noel",
+            "superkahraman": "süperkahraman",
+        } if tr else {
+            "yilbasi": "Christmas / New Year's",
+            "superkahraman": "superhero",
+        }
+        themes = ", ".join(names.get(theme, theme) for theme in new["required_themes"])
+        parts.append(f"{themes} teması olsun" if tr else f"theme: {themes}")
     if ch("min_year") or ch("max_year"):
         a, b = new.get("min_year"), new.get("max_year")
         if a and b:
@@ -588,6 +623,23 @@ def describe(new: dict, old: dict, tr: bool, unsupported=None, rating_source=Non
     return (GOT_IT[1 if tr else 0] + ", ".join(parts) + ".") if parts else ""
 
 
+def conflict_note(filters: dict, tr: bool) -> str:
+    genres = {genre.lower() for genre in filters.get("genres", [])}
+    expected = {
+        rec.THEME_GENRE[theme]
+        for theme in filters.get("required_themes", [])
+        if theme in rec.THEME_GENRE
+    }
+    conflicts = sorted(genre for genre in expected if genre.lower() not in genres)
+    if not genres or not conflicts:
+        return ""
+    names = _g(conflicts, tr)
+    return (
+        f"Bu temayla genellikle {names} türü ilişkilidir."
+        if tr else f"This theme is commonly associated with {names}."
+    )
+
+
 # ---------- conversation state ----------
 def new_state(flow: str) -> dict:
     return {"flow": flow, "slot": "", "asked": [], "filters": {}, "moods": [], "said": [],
@@ -607,7 +659,8 @@ def ui_slots(ui: dict) -> set[str]:
         s.add("country")
     if ui.get("person"):
         s.add("person")
-    if ui.get("min_rating") or ui.get("max_runtime") or ui.get("exclude_themes"):
+    if (ui.get("min_rating") or ui.get("max_runtime")
+            or ui.get("exclude_themes") or ui.get("required_themes")):
         s.add("extra")
     return s
 
@@ -718,6 +771,21 @@ def absorb(st: dict, text: str, chip_id: str, genres: list[str], refine: bool) -
                 st["moods"].append(taste)
             found = True
         else:
+            previous_themes = set(st["filters"].get("required_themes", []))
+            requested_themes = set(parsed["filters"].get("required_themes", []))
+            if requested_themes:
+                replaced_themes = previous_themes - requested_themes
+            else:
+                replaced_themes = previous_themes & set(parsed["filters"].get("exclude_themes", []))
+            if replaced_themes:
+                replaced_patterns = [
+                    rec.THEMES[theme][0] for theme in replaced_themes if theme in rec.THEMES
+                ]
+                for key in ("moods", "said"):
+                    st[key] = [
+                        item for item in st[key]
+                        if not any(re.search(pattern, norm_text(item)) for pattern in replaced_patterns)
+                    ]
             for k in parsed["clear"]:
                 st["filters"].pop(k, None)
             constrained = bool(parsed["filters"] or parsed["clear"] or parsed["invalid"] or parsed["unsupported"])
@@ -752,6 +820,11 @@ def absorb(st: dict, text: str, chip_id: str, genres: list[str], refine: bool) -
                 mood_given = True
             if parsed["hits"] or parsed["filters"] or parsed["clear"] or parsed["unsupported"]:
                 found = True
+
+            for key in parsed["filters"].get("required_themes", []):
+                taste = rec.THEME_TASTE.get(key)
+                if taste and taste not in st["moods"]:
+                    st["moods"].append(taste)
 
             mood_text = text
             if parsed["filters"].get("exclude_genres"):
@@ -788,7 +861,7 @@ def absorb(st: dict, text: str, chip_id: str, genres: list[str], refine: bool) -
 
 def respond(st: dict, tr: bool, ready: bool, ack: str, ui: dict, chips: list | None = None, reply: str | None = None) -> dict:
     i = 1 if tr else 0
-    covered = ui_slots(ui)
+    covered = ui_slots({**st.get("filters", {}), **ui})
     nxt = None
     if not ready and chips is None:
         slots = FLOWS[st["flow"]]
@@ -819,8 +892,8 @@ def run(action: str, text: str, chip_id: str, state: dict, lang: str, ui: dict, 
     genres = rec.facets()["genres"]
     st = new_state(flow) if (action == "start" or not state) else state
 
-    # Synchronize active UI filters with the chat state.
-    st["filters"] = dict(ui)
+    # Keep chat-derived filters across turns while letting active UI values win.
+    st["filters"] = {**st.get("filters", {}), **ui}
 
     text = (text or "").strip()
     if action == "pick":
@@ -830,6 +903,10 @@ def run(action: str, text: str, chip_id: str, state: dict, lang: str, ui: dict, 
     slot_before = st["slot"]
     found = absorb(st, text, chip_id, genres, refine=(action == "refine")) if (text or chip_id) else True
     ack = describe(st["filters"], before, tr, st.get("unsupported"), st.get("rating_source")) if (text and not chip_id) else ""
+
+    note = conflict_note(st["filters"], tr)
+    if note:
+        ack = (ack + " " + note).strip()
 
     if action == "refine":
         if not found:  # nothing understood: ask instead of searching blindly

@@ -13,6 +13,7 @@ def load_recommender():
     chromadb = types.ModuleType("chromadb")
     chromadb.PersistentClient = lambda **kwargs: object()
     ollama = types.ModuleType("ollama")
+    ollama.Client = lambda: types.SimpleNamespace(close=lambda: None)
     config = types.ModuleType("config")
     config.CHAT_MODELS = ()
     config.CHROMA_DIR = "unused-test-index"
@@ -76,6 +77,37 @@ class PassesFilterTests(unittest.TestCase):
 
     def test_genre_mismatch_fails(self):
         self.check_passes(False, movie(), {"genres": ["Horror"]})
+
+    def test_theme_filter_without_genre_filter_does_not_raise(self):
+        self.check_passes(
+            True,
+            movie(keywords="christmas|new year's eve", overview="A holiday story."),
+            {"required_themes": ["yilbasi"]},
+        )
+
+    def test_holiday_theme_matches_overview_or_keywords(self):
+        filters = {"required_themes": ["yilbasi"]}
+        self.check_passes(True, movie(overview="A Christmas Eve gathering."), filters)
+        self.check_passes(True, movie(keywords="new year's eve"), filters)
+        self.check_passes(False, movie(overview="A winter romance."), filters)
+
+    def test_superhero_theme_matches_overview_or_keywords(self):
+        filters = {"required_themes": ["superkahraman"]}
+        self.check_passes(True, movie(overview="A superhero saves the city."), filters)
+        self.check_passes(True, movie(keywords="superhero"), filters)
+        self.check_passes(False, movie(overview="A romantic comedy."), filters)
+
+    def test_all_requested_genres_are_required_for_romantic_comedy(self):
+        filters = {"genres": ["Comedy", "Romance"], "genres_all": True}
+        self.check_passes(True, movie(genres="Comedy|Romance"), filters)
+        self.check_passes(False, movie(genres="Comedy|Drama"), filters)
+
+    def test_tmdb_keyword_match_satisfies_holiday_theme_without_overview_text(self):
+        self.check_passes(
+            True,
+            movie(source="web", overview="A winter story.", _matched_themes=["yilbasi"]),
+            {"required_themes": ["yilbasi"]},
+        )
 
     def test_missing_genre_fails_inclusion_filter(self):
         self.check_passes(False, movie(genres=None), {"genres": ["Comedy"]})

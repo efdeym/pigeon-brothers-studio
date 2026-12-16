@@ -1,6 +1,7 @@
 """Pigeon Brothers Studio API. Run: uvicorn main:app --reload --port 8000"""
 
 import datetime
+import json
 import random
 import time
 
@@ -35,8 +36,9 @@ class Filters(BaseModel):
     genres: list[str] = []
     exclude_genres: list[str] = []
     exclude_themes: list[str] = []
+    required_themes: list[str] = []
+    genres_all: bool = False       # True: seçilen türlerin HEPSİ gerekli
     country: str | None = None
-    language: str | None = None
     person: str | None = None
     max_cert: str | None = None
 
@@ -266,6 +268,11 @@ def recommend(body: RecommendIn):
             vec, filters, locked_keys, exclude, body.count,
             body.web,
         )
+        print(
+            "[FILTERS] effective recommendation filters "
+            + json.dumps(filters, ensure_ascii=False, sort_keys=True),
+            flush=True,
+        )
         if excluded_movies:
             cands, dropped, used_web, web_note = rec.gather(
                 *gather_args,
@@ -285,6 +292,16 @@ def recommend(body: RecommendIn):
     except Exception as err:  # noqa: BLE001
         raise HTTPException(503, f"Film index not ready: run python ingest.py ({err})") from err
     if not cands:
+        if filters.get("required_themes"):
+            raise HTTPException(404, {
+                "code": "THEME_NO_MATCH",
+                "required_themes": filters["required_themes"],
+                "web": web_note,
+                "relaxable": [
+                    "genres", "min_year", "max_year", "country", "max_cert",
+                    "max_runtime", "min_rating", "person",
+                ],
+            })
         raise HTTPException(404, {
             "code": "NO_MATCH",
             "web": web_note,

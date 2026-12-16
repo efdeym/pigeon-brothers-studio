@@ -1,7 +1,9 @@
+import io
 import importlib
 import sys
 import types
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -47,6 +49,7 @@ def load_main_without_database_side_effects():
         "config": config,
         "db": db,
         "ollama": ollama,
+        "numpy": rec.np,
         "recommender": rec,
     }
     with patch.dict(sys.modules, stubs):
@@ -272,6 +275,36 @@ class FilterRelaxationTests(unittest.TestCase):
             },
             raised.exception.detail,
         )
+
+    def test_turkish_response_language_does_not_add_country_and_theme_no_match_is_explicit(self):
+        body = main.RecommendIn(
+            mode="mood",
+            text="romantic comedy Christmas",
+            lang="Turkish",
+            count=1,
+            filters=main.Filters(
+                genres=["Comedy", "Romance"],
+                genres_all=True,
+                required_themes=["yilbasi"],
+            ),
+        )
+        output = io.StringIO()
+        with patch.object(rec, "pick_model", return_value="mock-model"), patch.object(
+            rec, "to_english", return_value=body.text
+        ), patch.object(rec, "embed_query", return_value=[0.0]), patch.object(
+            rec, "gather", return_value=([], [], False, "ok")
+        ) as gather, redirect_stdout(output):
+            with self.assertRaises(main.HTTPException) as raised:
+                main.recommend(body)
+
+        effective = gather.call_args.args[1]
+        self.assertNotIn("country", effective)
+        self.assertEqual(["yilbasi"], effective["required_themes"])
+        self.assertEqual(["Comedy", "Romance"], effective["genres"])
+        self.assertEqual("THEME_NO_MATCH", raised.exception.detail["code"])
+        self.assertIn("genres", raised.exception.detail["relaxable"])
+        self.assertIn('"required_themes": ["yilbasi"]', output.getvalue())
+        self.assertNotIn('"country"', output.getvalue())
 
     def test_local_search_failure_maps_to_service_unavailable(self):
         body = main.RecommendIn(mode="mood", text="test taste", count=1)

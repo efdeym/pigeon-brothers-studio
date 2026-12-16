@@ -42,7 +42,9 @@ export interface Filters {
   max_year?: number;
   min_rating?: number;
   genres?: string[];
+  genres_all?: boolean;
   exclude_genres?: string[];
+  required_themes?: string[];
   exclude_themes?: string[];
   country?: string;
   person?: string;
