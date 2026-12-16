@@ -78,6 +78,54 @@ class PassesFilterTests(unittest.TestCase):
     def test_genre_mismatch_fails(self):
         self.check_passes(False, movie(), {"genres": ["Horror"]})
 
+    def test_arthouse_requires_rating_vote_floor_and_excludes_mainstream_family(self):
+        filters = {"arthouse": True}
+        base = {
+            "rating": 7.6,
+            "vote_count": 120,
+            "popularity": 12,
+            "genres": "Drama",
+        }
+        self.check_passes(True, movie(**base), filters)
+        self.check_passes(False, movie(**{**base, "genres": "Family"}), filters)
+        self.check_passes(False, movie(**{**base, "rating": 6.9}), filters)
+        self.check_passes(False, movie(**{**base, "vote_count": 49}), filters)
+        self.check_passes(False, movie(**{**base, "vote_count": 5001}), filters)
+        self.check_passes(False, movie(**{**base, "popularity": 50.1}), filters)
+
+    def test_arthouse_ranking_boosts_festival_and_auteur_signals(self):
+        festival = movie(
+            id="festival", rating=7.8, popularity=20, vote_count=100,
+            keywords="Cannes Film Festival",
+        )
+        auteur = movie(
+            id="auteur", rating=7.7, popularity=15, vote_count=100,
+            director="Auteur Director",
+        )
+        ordinary = movie(
+            id="ordinary", rating=7.8, popularity=10, vote_count=100,
+        )
+        ordered = sorted(
+            [ordinary, auteur, festival],
+            key=lambda film: rec._arthouse_rank_key(film, {"auteur director"}),
+        )
+        self.assertEqual(["festival", "auteur", "ordinary"], [film["id"] for film in ordered])
+
+    def test_auteur_signal_uses_consistently_high_rated_directors(self):
+        filmography = [
+            movie(
+                id=f"film-{number}",
+                director="Auteur Director",
+                rating=7.8,
+                vote_count=150,
+                popularity=12,
+                genres="Drama",
+            )
+            for number in range(3)
+        ]
+        directors = rec._catalog_auteur_directors(filmography)
+        self.assertIn("auteur director", directors)
+
     def test_theme_filter_without_genre_filter_does_not_raise(self):
         self.check_passes(
             True,

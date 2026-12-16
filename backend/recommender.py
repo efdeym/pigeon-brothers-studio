@@ -38,6 +38,11 @@ RISKY = {"horror", "crime", "thriller", "war"}
 
 
 SOFT = ["genres", "min_year", "max_year"]
+ARTHOUSE_MIN_RATING = 7.0
+ARTHOUSE_MIN_VOTES = 50
+ARTHOUSE_MAX_VOTES = 5000
+ARTHOUSE_MAX_POPULARITY = 50.0
+FAMILY_GENRE_ID = 10751
 
 HARD = {
     "max_cert",
@@ -47,6 +52,7 @@ HARD = {
     "exclude_themes",
     "exclude_collections",
     "required_themes",
+    "arthouse",
     "min_rating",
     "max_runtime",
 }
@@ -100,7 +106,7 @@ THEMES = {
         r"\b(super[\s-]*hero(?:es|s)?|super[\s-]*kahraman\w*)\b",
         r"\bsuper[\s-]*hero(?:es|s)?\b|\bsuper[\s-]*kahraman\w*\b",
     ),
-    "arkadaslik": (r"\b(arkadas\w*|friendship|friends?)\b",
+    "arkadaslik": (r"\b(arkadaslik\w*|friendship)\b",
                    r"\b(friends?|friendship|best friends?|buddy|buddies|pals?)\b"),
     "uzay": (r"\b(uzay\w*|outer\s*space|space|astronaut\w*)\b",
              r"\b(outer space|spaceships?|spacecraft|space station|astronauts?|galax\w+|interstellar|planets?)\b"),
@@ -553,6 +559,13 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
         }
         p: dict = {"sort_by": "vote_count.desc", "include_adult": "false",
                    "vote_count.gte": 10 if f.get("country") else 30}
+        if f.get("arthouse"):
+            p.update({
+                "sort_by": "popularity.asc",
+                "vote_average.gte": ARTHOUSE_MIN_RATING,
+                "vote_count.gte": ARTHOUSE_MIN_VOTES,
+                "vote_count.lte": ARTHOUSE_MAX_VOTES,
+            })
         if f.get("country"):
             p["with_origin_country"] = f["country"]
         if f.get("min_year"):
@@ -561,10 +574,12 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
             p["primary_release_date.lte"] = f"{f['max_year']}-12-31"
         inc = [str(by_name[g.lower()]) for g in f.get("genres", []) if g.lower() in by_name]
         exc = [str(by_name[g.lower()]) for g in f.get("exclude_genres", []) if g.lower() in by_name]
+        if f.get("arthouse"):
+            exc.append(str(by_name.get("family", FAMILY_GENRE_ID)))
         if inc:
             p["with_genres"] = ("," if f.get("genres_all") else "|").join(inc)
         if exc:
-            p["without_genres"] = ",".join(exc)
+            p["without_genres"] = ",".join(sorted(set(exc), key=int))
         if f.get("max_runtime"):
             p["with_runtime.lte"] = f["max_runtime"]
         if f.get("min_rating"):
@@ -653,10 +668,20 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
                         continue
 
                 ov = (m.get("overview") or "").strip()
+                vote_count = int(m.get("vote_count") or 0)
+                popularity = float(m.get("popularity") or 0)
+                if f.get("arthouse") and (
+                    vote_count < ARTHOUSE_MIN_VOTES
+                    or vote_count > ARTHOUSE_MAX_VOTES
+                    or popularity > ARTHOUSE_MAX_POPULARITY
+                    or float(m.get("vote_average") or 0) < ARTHOUSE_MIN_RATING
+                ):
+                    continue
                 out.append({
                     "id": cid, "tmdb_id": m["id"], "title": m.get("title", ""), "year": int(date[:4]),
                     "type": "movie", "genres": "|".join(by_id[g] for g in m.get("genre_ids", []) if g in by_id),
                     "rating": m.get("vote_average", 0), "runtime": runtime,
+                    "vote_count": vote_count, "popularity": popularity,
                     "director": "|".join(director_names), "cast": "|".join(cast_names),
                     "countries": f.get("country", ""), "country_names": country_name(f["country"]) if f.get("country") else "",
                     "overview": ov if len(ov) > 40 else "No English synopsis available.",
@@ -826,6 +851,70 @@ def _year_number(value):
     return int(number)
 
 
+def _is_arthouse_eligible(movie: dict) -> bool:
+    genres = {genre.lower() for genre in split(movie.get("genres"))}
+    rating = _finite_number(movie.get("rating"))
+    vote_count = _finite_number(movie.get("vote_count", movie.get("votes")))
+    popularity = _finite_number(movie.get("popularity"))
+    return bool(
+        "family" not in genres
+        and rating is not None
+        and rating >= ARTHOUSE_MIN_RATING
+        and vote_count is not None
+        and ARTHOUSE_MIN_VOTES <= vote_count <= ARTHOUSE_MAX_VOTES
+        and (popularity is None or popularity <= ARTHOUSE_MAX_POPULARITY)
+    )
+
+
+def _catalog_auteur_directors(movies: list[dict]) -> set[str]:
+    ratings_by_director: dict[str, list[float]] = {}
+    for movie in movies:
+        if not _is_arthouse_eligible(movie):
+            continue
+        rating = _finite_number(movie.get("rating"))
+        if rating is None:
+            continue
+        for director in split(movie.get("director")):
+            ratings_by_director.setdefault(norm_text(director), []).append(rating)
+    return {
+        director
+        for director, ratings in ratings_by_director.items()
+        if len(ratings) >= 3 and sum(ratings) / len(ratings) >= 7.5
+    }
+
+
+def _festival_signal(movie: dict) -> bool:
+    text = norm_text(" ".join(filter(None, (
+        str(movie.get("keywords") or ""),
+        str(movie.get("_o") or ""),
+        str(movie.get("overview") or ""),
+    ))))
+    return bool(re.search(
+        r"\b(film festival|festival|cannes|sundance|berlinale|venice film|"
+        r"palme d or|golden bear|golden lion|grand jury prize)\b",
+        text,
+    ))
+
+
+def _arthouse_rank_key(movie: dict, auteur_directors: set[str]) -> tuple:
+    rating = _finite_number(movie.get("rating")) or 0
+    popularity = _finite_number(movie.get("popularity"))
+    if popularity is None or popularity <= 0:
+        popularity = _finite_number(movie.get("vote_count", movie.get("votes"))) or float("inf")
+    is_festival_film = _festival_signal(movie)
+    is_auteur_film = any(
+        norm_text(director) in auteur_directors
+        for director in split(movie.get("director"))
+    )
+    boost = (0.35 if is_festival_film else 0) + (0.2 if is_auteur_film else 0)
+    return (
+        -(rating + boost),
+        popularity,
+        -rating,
+        -_finite_number(movie.get("score")) if _finite_number(movie.get("score")) is not None else 0,
+    )
+
+
 def passes(m: dict, f: dict) -> bool:
     web = m.get("source") == "web"
     if m.get("type") == "tv":  # films only
@@ -868,6 +957,8 @@ def passes(m: dict, f: dict) -> bool:
         elif not genres & wanted:         # varsayılan: biri yeter
             return False
     if f.get("exclude_genres") and genres & {g.lower() for g in f["exclude_genres"]}:
+        return False
+    if f.get("arthouse") and not _is_arthouse_eligible(m):
         return False
 
     txt = norm_text(" ".join(filter(None, (
@@ -1050,6 +1141,7 @@ def search(
 def _wants_web(f: dict, local: list, need: int) -> bool:
     return bool(
         f.get("country") or f.get("required_themes") or f.get("exclude_collections")
+        or f.get("arthouse")
     ) or len(local) < need
 
 
@@ -1067,6 +1159,7 @@ def gather(
     Returns (candidates, dropped_filters, used_web, web_note)."""
     f, dropped, note = dict(filters), [], ("off" if not use_web else "skipped")
     excluded_movies = excluded_movies or []
+    auteur_directors = _catalog_auteur_directors(index().metas) if f.get("arthouse") else set()
     for collection_name in f.get("exclude_collections", []):
         _collection_movie_ids(collection_name)
     while True:
@@ -1079,6 +1172,8 @@ def gather(
             local = search(vec, f, exclude, k, excluded_movies=excluded_movies)
         else:
             local = search(vec, f, exclude, k)
+        if f.get("arthouse"):
+            local = sorted(local, key=lambda movie: _arthouse_rank_key(movie, auteur_directors))
         cands = local
         if use_web and _wants_web(f, local, need):
             pool, note = web_ranked(vec, f, exclude | {c["id"] for c in local})
@@ -1093,7 +1188,12 @@ def gather(
                     continue
                 unique.append(candidate)
                 seen.append(candidate)
-            cands = sorted(unique, key=lambda c: -c["score"])[:k]
+            if f.get("arthouse"):
+                cands = sorted(
+                    unique, key=lambda movie: _arthouse_rank_key(movie, auteur_directors)
+                )[:k]
+            else:
+                cands = sorted(unique, key=lambda c: -c["score"])[:k]
         if len(cands) >= need:
             break
         key = next((x for x in SOFT if x in f and x not in locked), None)

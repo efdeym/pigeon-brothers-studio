@@ -210,6 +210,46 @@ class ChatFilterTests(unittest.TestCase):
         self.assertEqual(["Romance"], filters["exclude_genres"])
         self.assertNotIn("exclude_collections", filters)
 
+    def test_viewing_companion_is_not_a_theme_or_filter(self):
+        requests = (
+            "Akşam kız arkadaşımla film izleyeceğiz.",
+            "I want to watch with friends.",
+            "Bu akşam ailemle film izleyeceğim.",
+        )
+        for text in requests:
+            with self.subTest(text=text):
+                filters = chat.parse_text(text, GENRES)["filters"]
+                self.assertNotIn("required_themes", filters)
+                self.assertNotIn("genres", filters)
+                self.assertNotIn("max_cert", filters)
+                self.assertNotIn("country", filters)
+
+    def test_explicit_arthouse_request_is_summarized_before_search(self):
+        text = (
+            "Akşam kız arkadaşımla film izleyeceğiz, beni entelektüel "
+            "gösterecek niş sanat filmleri öner"
+        )
+        parsed = chat.parse_text(text, GENRES)
+        filters = parsed["filters"]
+
+        self.assertTrue(filters["arthouse"])
+        self.assertNotIn("required_themes", filters)
+        self.assertNotIn("genres", filters)
+        response = chat.run("refine", text, "", {}, "Turkish", {}, "normal")
+        self.assertIn("niş sanat sineması", response["reply"])
+        self.assertIn("50–5000 oy", response["reply"])
+
+    def test_friendship_theme_requires_a_theme_expression(self):
+        self.assertEqual(
+            ["arkadaslik"],
+            chat.parse_text("Arkadaşlık temalı bir film", GENRES)["filters"]["required_themes"],
+        )
+        for text in ("Arkadaşlarımla film izleyeceğim", "I will watch with friends"):
+            with self.subTest(text=text):
+                self.assertNotIn(
+                    "required_themes", chat.parse_text(text, GENRES)["filters"]
+                )
+
     def test_unrelated_words_do_not_match_turkish_genre_stems(self):
         for phrase in ("Korkuluk ve komedikal anlatım", "Korkunçluk üzerine bir metin"):
             with self.subTest(phrase=phrase):

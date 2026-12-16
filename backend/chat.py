@@ -266,6 +266,20 @@ def _genre_pattern(word: str) -> str:
     return rf"\b{re.escape(word)}{suffix_pattern}\b"
 
 
+_VIEWING_CONTEXT = re.compile(
+    r"\bwith\s+(?:(?:my|a|the)\s+)?(?:girlfriend|boyfriend|friends?|family)\b|"
+    r"\b(?:my|a)\s+(?:girlfriend|boyfriend|friends?|family)\b|"
+    r"\b(?:(?:kız|kiz)\s+)?arkadaş(?:ım|im)(?:(?:la|le|yla|yle)|\s+ile)?\b|"
+    r"\barkadaş(?:lar(?:ım|im)?(?:(?:la|le|yla|yle)|\s+ile)?|larla|larıyla|lariyla)\b|"
+    r"\b(?:ailemle|aileyle|ailece|aile\s+ile|sevgilimle)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_viewing_context(text: str) -> str:
+    return re.sub(r"\s+", " ", _VIEWING_CONTEXT.sub(" ", text)).strip()
+
+
 def _negative_phrases(text: str, people: list[str]) -> list[str]:
     clauses = re.split(r"[,;.!?]|\b(?:ama|fakat|ancak|but|however)\b", norm_text(text))
     markers = re.compile(
@@ -361,7 +375,7 @@ def _excluded_collections(
 
 
 def parse_text(text: str, genre_names: list[str]) -> dict:
-    n = norm_text(text)
+    n = norm_text(_strip_viewing_context(text))
     tokens = re.findall(r"[\w+'-]+", n)
     f: dict = {}
     hits: set[str] = set()
@@ -418,6 +432,13 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
     if exc:
         f["exclude_genres"] = sorted(exc)
 
+    if re.search(
+        r"\b(art[\s-]?house|arthouse|sanat\s+filmi|sanat\s+sinemasi|nis|"
+        r"festival\s+(?:filmi|filmleri|odullu)|odullu\s+festival|entelektuel|auteur)\b",
+        n,
+    ):
+        f["arthouse"] = True
+
     # Temalar CÜMLECİK bazında taranır; negasyon yan cümleciğe sızmaz
     inc_themes, exc_themes = set(), set()
     for clause in clauses:
@@ -461,7 +482,11 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
         hits.add("age")
     if re.search(r"(13\s*\+|\+\s*13|pg-?13|\bteens?\b|\bgenc)", n):
         caps.append("PG-13")
-    if re.search(r"\b(aile\w*|family|cocuk\w*|kids?|children)\b", n):
+    if re.search(
+        r"\b(family[-\s]+(friendly|films?|movies?)|aile\s+(filmi|filmleri|turu|temali)|"
+        r"cocuk\w*|kids?|children)\b",
+        n,
+    ):
         caps.append("PG")
     if caps:
         f["max_cert"] = min(caps, key=CERT_ORDER.index)
@@ -615,7 +640,7 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
         f["person"] = person
         f["person_role"] = role
 
-    key_slot = {"max_cert": "age", "genres": "genre", "exclude_genres": "genre", "min_year": "era",
+    key_slot = {"max_cert": "age", "genres": "genre", "exclude_genres": "genre", "arthouse": "extra", "min_year": "era",
                 "max_year": "era", "country": "country", "min_rating": "extra",
                 "required_themes": "extra", "person": "person",
                 "exclude_collections": "extra"}
@@ -708,6 +733,12 @@ def describe(new: dict, old: dict, tr: bool, unsupported=None, rating_source=Non
     if ch("exclude_collections"):
         names = ", ".join(new["exclude_collections"])
         parts.append(f"şu seriler olmasın: {names}" if tr else f"exclude the {names} series")
+    if ch("arthouse"):
+        parts.append(
+            "niş sanat sineması (puanı en az 7, 50–5000 oy, popülerlik en fazla 50; aile/ana akım hariç)"
+            if tr else
+            "arthouse (rating ≥7, 50–5000 votes, popularity ≤50; no family or mainstream films)"
+        )
     if ch("required_themes"):
         names = {
             "yilbasi": "yılbaşı / Noel",
@@ -958,8 +989,12 @@ def absorb(st: dict, text: str, chip_id: str, genres: list[str], refine: bool) -
                 taste = rec.THEME_TASTE.get(key)
                 if taste and taste not in st["moods"]:
                     st["moods"].append(taste)
+            if parsed["filters"].get("arthouse"):
+                taste = "high-rated niche arthouse, festival and auteur cinema"
+                if taste not in st["moods"]:
+                    st["moods"].append(taste)
 
-            mood_text = text
+            mood_text = _strip_viewing_context(text)
             if parsed["filters"].get("exclude_genres"):
                 # Do not embed rejected genres as positive preferences.
                 mood_text = ""

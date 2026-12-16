@@ -76,6 +76,7 @@ function describeFilters(f: Filters, tr: boolean): string {
   if (f.genres?.length) parts.push(f.genres.join("/"));
   if (f.exclude_genres?.length) parts.push(`${tr ? "hariç" : "not"} ${f.exclude_genres.join("/")}`);
   if (f.exclude_collections?.length) parts.push(`${tr ? "hariç seri" : "excluded series"}: ${f.exclude_collections.join("/")}`);
+  if (f.arthouse) parts.push(tr ? "niş sanat sineması" : "arthouse");
   return parts.join(", ");
 }
 

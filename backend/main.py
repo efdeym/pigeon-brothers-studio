@@ -39,6 +39,7 @@ class Filters(BaseModel):
     exclude_collections: list[str] = []
     required_themes: list[str] = []
     genres_all: bool = False       # True: seçilen türlerin HEPSİ gerekli
+    arthouse: bool = False
     country: str | None = None
     person: str | None = None
     person_role: str | None = None

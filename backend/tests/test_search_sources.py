@@ -236,6 +236,41 @@ class SearchSourceTests(unittest.TestCase):
         self.assertIn('"with_keywords": "207317|613"', output.getvalue())
         self.assertNotIn("with_origin_country", output.getvalue())
 
+    def test_arthouse_discover_excludes_family_and_sets_rating_vote_limits(self):
+        movie = {
+            "id": 88,
+            "title": "Small Festival Film",
+            "release_date": "2021-05-01",
+            "genre_ids": [18],
+            "overview": "An independent story long enough for the recommendation test.",
+            "vote_average": 8.1,
+            "vote_count": 120,
+            "popularity": 14.0,
+        }
+
+        with patch.object(rec, "TMDB_API_KEY", "fake-key"), patch.object(
+            rec, "is_online", return_value=True
+        ), patch.object(
+            rec, "genre_maps", return_value=(
+                {"drama": 18, "family": 10751},
+                {18: "Drama", 10751: "Family"},
+            )
+        ), patch.object(
+            rec, "tmdb_get", return_value={"results": [movie], "total_pages": 1}
+        ) as request:
+            found, note = rec.web_pool({"arthouse": True}, set())
+
+        self.assertEqual("ok", note)
+        self.assertEqual(1, len(found))
+        discover = next(call for call in request.call_args_list if call.args[0] == "/discover/movie")
+        self.assertEqual("popularity.asc", discover.kwargs["sort_by"])
+        self.assertEqual(7.0, discover.kwargs["vote_average.gte"])
+        self.assertEqual(50, discover.kwargs["vote_count.gte"])
+        self.assertEqual(5000, discover.kwargs["vote_count.lte"])
+        self.assertEqual("10751", discover.kwargs["without_genres"])
+        self.assertEqual(120, found[0]["vote_count"])
+        self.assertEqual(14.0, found[0]["popularity"])
+
     def test_holiday_theme_searches_web_even_if_local_count_is_sufficient(self):
         local = [candidate("local-1"), candidate("local-2")]
         with patch.object(rec, "search", return_value=local), patch.object(
