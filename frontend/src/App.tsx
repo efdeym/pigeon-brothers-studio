@@ -307,6 +307,8 @@ const setYears = (a?: number, b?: number) => {
         relaxed?: boolean;
         dropped?: string[];
         unrecognized_exclusions?: string[];
+        unresolved_exclusions?: string[];
+        unresolved_people?: string[];
         required_themes?: string[];
         actors?: string[];
         relaxable?: string[];
@@ -319,6 +321,34 @@ const setYears = (a?: number, b?: number) => {
         `"${phrase}" ifadesini tür ya da seri olarak tanıyamadım; diğer filtrelerle devam ettim.`,
       )
     ).join("\n");
+    if (d?.code === "UNRESOLVED_EXCLUSIONS") {
+      const series = (d.unresolved_exclusions ?? []).map((phrase) =>
+        tr(
+          `I couldn't verify "${phrase}" as a complete film series in the local catalog.`,
+          `"${phrase}" ifadesini yerel katalogda tam bir film serisi olarak doğrulayamadım.`,
+        )
+      );
+      const people = (d.unresolved_people ?? []).map((name) =>
+        tr(
+          `I couldn't match excluded actor "${name}" to local cast data.`,
+          `"${name}" hariç tutulan oyuncusunu yerel oyuncu verisinde eşleştiremedim.`,
+        )
+      );
+      return {
+        text: [
+          ...series,
+          ...people,
+          tr(
+            "I did not search or return films because that could violate your exclusion. Please clarify the exact series/actor, or clear filters to remove the restriction.",
+            "Hariç tutma kısıtını ihlal etmemek için arama yapmadım ve film döndürmedim. Lütfen seri/oyuncu adını netleştir ya da kısıtı kaldırmak için filtreleri temizle.",
+          ),
+        ].join("\n"),
+        chips: [
+          { id: "ui:clear", label: tr("Clear filters and retry", "Filtreleri temizle ve tekrar dene") },
+          { id: "ui:new", label: tr("New chat", "Yeni sohbet") },
+        ],
+      };
+    }
     if (d?.code === "THEME_NO_MATCH") {
       const themes = (d.required_themes ?? []).map((theme) =>
         theme === "yilbasi" ? tr("Christmas / New Year's", "Yılbaşı / Noel") : theme
@@ -954,7 +984,7 @@ const handleDeleteChat = async (chatId: string) => {
           PIGEON BROTHERS STUDIO
         </h1>
 
-        <div className="grid gap-4 lg:grid-cols-[210px_minmax(0,1fr)_340px]">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-[210px_minmax(0,1fr)_340px]">
           <div className="min-w-0 space-y-4 lg:self-start">
             <ModePanel onPick={startMode} disabled={busy} />
             <ChatHistory
@@ -971,7 +1001,7 @@ onDelete={(id) => void handleDeleteChat(id)}
 />
           </div>
 
-          <section className="relative self-start overflow-hidden rounded-md border-[6px] border-double border-gold bg-gradient-to-b from-[#1b1214] to-cinema shadow-[0_0_60px_rgba(212,175,55,0.2)]">
+          <section className="relative flex min-h-0 min-w-0 flex-col overflow-hidden rounded-md border-[6px] border-double border-gold bg-gradient-to-b from-[#1b1214] to-cinema shadow-[0_0_60px_rgba(212,175,55,0.2)] lg:h-[calc(100vh-5rem)]">
             <div className="flex items-center gap-3 border-b border-gold/30 bg-black/40 px-4 py-2">
               <SafeImage srcs={[ASSETS.images.projectionist]} alt="The Chief Projectionist" hint="512x512" className="h-12 w-12 rounded-full border-2 border-gold object-cover" />
               <span className="flex-1 font-display text-sm tracking-[0.25em] text-gold">THE CHIEF PROJECTIONIST</span>
@@ -981,7 +1011,7 @@ onDelete={(id) => void handleDeleteChat(id)}
             </div>
             {backendNote && <div className="bg-amber px-4 py-1.5 text-center font-mono text-xs text-black">⚠ {backendNote}</div>}
 
-            <div ref={boxRef} className="relative h-[62vh] space-y-4 overflow-y-auto px-4 py-4">
+            <div ref={boxRef} className="relative h-[62vh] min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4 lg:h-auto">
               {items.map((it, idx) => (
                 <div key={it.id} ref={idx === lastIdx ? lastRef : undefined}>
                   {it.kind === "bot" && (

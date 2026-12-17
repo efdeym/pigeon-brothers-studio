@@ -7,6 +7,7 @@ import recommender as rec
 def expected(**overrides):
     value = {
         "actors": [],
+        "exclude_actors": [],
         "directors": [],
         "include_genres": [],
         "exclude_genres": [],
@@ -44,6 +45,15 @@ CASES = [
             actors=["Emma Watson"],
             exclude_titles=["Harry Potter"],
             language="Turkish",
+        ),
+    ),
+    (
+        "Recommend a movie starring Robert Pattinson, but one that doesn't feature Zendaya and isn't part of the Twilight series.",
+        expected(
+            actors=["Robert Pattinson"],
+            exclude_actors=["Zendaya"],
+            exclude_titles=["Twilight"],
+            language="English",
         ),
     ),
     (
@@ -138,10 +148,16 @@ class StructuredFilterParserTests(unittest.TestCase):
     def test_normalizes_possessive_names_and_negative_countries(self):
         raw = {
             "actors": ["zendaya nın", "Tom Holland'ın"],
+            "exclude_actors": ["Zendaya"],
             "directors": [],
             "include_genres": ["comedy"],
             "exclude_genres": ["romance"],
-            "exclude_titles": ["Harry Potter"],
+            "exclude_titles": [
+                "Harry Potter",
+                "Zendaya Twilight",
+                "Twilight series",
+                "The Twilight Saga",
+            ],
             "countries": ["!Turkey"],
             "years": {"from": 2001, "to": None},
             "max_runtime": 100,
@@ -152,9 +168,10 @@ class StructuredFilterParserTests(unittest.TestCase):
         self.assertEqual(
             expected(
                 actors=["Zendaya", "Tom Holland"],
+                exclude_actors=["Zendaya"],
                 include_genres=["Comedy"],
                 exclude_genres=["Romance"],
-                exclude_titles=["Harry Potter"],
+                exclude_titles=["Harry Potter", "Twilight"],
                 countries=["!TR"],
                 years={"from": 2001, "to": None},
                 max_runtime=100,
@@ -162,6 +179,23 @@ class StructuredFilterParserTests(unittest.TestCase):
             ),
             filter_parser.normalize(raw),
         )
+
+    def test_unknown_model_theme_is_not_promoted_to_a_search_filter(self):
+        raw = {
+            "actors": ["Ezgi Mola"],
+            "exclude_actors": [],
+            "directors": [],
+            "include_genres": [],
+            "exclude_genres": [],
+            "exclude_titles": [],
+            "countries": [],
+            "years": {"from": None, "to": None},
+            "max_runtime": None,
+            "themes": ["ezgi_mola", "yilbasi"],
+            "language": "Turkish",
+        }
+
+        self.assertEqual(["yilbasi"], filter_parser.normalize(raw)["themes"])
 
     @unittest.skipUnless(rec.pick_model(), "No local Ollama chat model available")
     def test_historical_user_prompts_match_the_fixed_json_schema(self):
