@@ -1,0 +1,175 @@
+import unittest
+
+import filter_parser
+import recommender as rec
+
+
+def expected(**overrides):
+    value = {
+        "actors": [],
+        "directors": [],
+        "include_genres": [],
+        "exclude_genres": [],
+        "exclude_titles": [],
+        "countries": [],
+        "years": {"from": None, "to": None},
+        "max_runtime": None,
+        "themes": [],
+        "language": "unknown",
+    }
+    value.update(overrides)
+    return value
+
+
+CASES = [
+    (
+        "ben romantik komedi olup hem de yılbaşı teması olsun istiyorum",
+        expected(
+            include_genres=["Romance", "Comedy"],
+            themes=["yilbasi"],
+            language="Turkish",
+        ),
+    ),
+    (
+        "romantik komedi, yılbaşı",
+        expected(
+            include_genres=["Romance", "Comedy"],
+            themes=["yilbasi"],
+            language="Turkish",
+        ),
+    ),
+    (
+        "emma watson olsun ama harry potter olmasın",
+        expected(
+            actors=["Emma Watson"],
+            exclude_titles=["Harry Potter"],
+            language="Turkish",
+        ),
+    ),
+    (
+        "romaantik olmasın, komedi olsun",
+        expected(
+            include_genres=["Comedy"],
+            exclude_genres=["Romance"],
+            language="Turkish",
+        ),
+    ),
+    (
+        "akşam kız arkadaşımla film izleyeceğiz, beni entelektüel gösterecek niş sanat filmleri öner",
+        expected(themes=["arthouse"], language="Turkish"),
+    ),
+    (
+        "asdfgh qwerty oynadığı filmler",
+        expected(actors=["Asdfgh Qwerty"], language="Turkish"),
+    ),
+    (
+        "naptın haciii",
+        expected(language="Turkish"),
+    ),
+    (
+        "Recommend me a film",
+        expected(language="English"),
+    ),
+    (
+        "cadılar bayramı temalı animasyon öner",
+        expected(
+            include_genres=["Animation"],
+            themes=["halloween"],
+            language="Turkish",
+        ),
+    ),
+    (
+        "a short thriller, not too violent",
+        expected(
+            include_genres=["Thriller"],
+            max_runtime=100,
+            themes=["!gore"],
+            language="English",
+        ),
+    ),
+    (
+        "bana sadece türk film öner Cem Yılmaz ve Yılmaz Erdoğan oynasın",
+        expected(
+            actors=["Cem Yılmaz", "Yılmaz Erdoğan"],
+            countries=["TR"],
+            language="Turkish",
+        ),
+    ),
+    (
+        "türk olmasın",
+        expected(countries=["!TR"], language="Turkish"),
+    ),
+    (
+        "zendaya nın",
+        expected(actors=["Zendaya"]),
+    ),
+    (
+        "tom holland'ın",
+        expected(actors=["Tom Holland"]),
+    ),
+    (
+        "Christopher Nolan'ın yönettiği filmler",
+        expected(directors=["Christopher Nolan"], language="Turkish"),
+    ),
+    (
+        "I want a Turkish-language film",
+        expected(language="English"),
+    ),
+    (
+        "Only Turkish movies, please",
+        expected(countries=["TR"], language="English"),
+    ),
+    (
+        "I want romantic comedies with Christmas themes",
+        expected(
+            include_genres=["Romance", "Comedy"],
+            themes=["yilbasi"],
+            language="English",
+        ),
+    ),
+]
+
+
+class StructuredFilterParserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.model = rec.pick_model()
+
+    def test_normalizes_possessive_names_and_negative_countries(self):
+        raw = {
+            "actors": ["zendaya nın", "Tom Holland'ın"],
+            "directors": [],
+            "include_genres": ["comedy"],
+            "exclude_genres": ["romance"],
+            "exclude_titles": ["Harry Potter"],
+            "countries": ["!Turkey"],
+            "years": {"from": 2001, "to": None},
+            "max_runtime": 100,
+            "themes": ["Christmas", "avoid violence"],
+            "language": "unknown",
+        }
+
+        self.assertEqual(
+            expected(
+                actors=["Zendaya", "Tom Holland"],
+                include_genres=["Comedy"],
+                exclude_genres=["Romance"],
+                exclude_titles=["Harry Potter"],
+                countries=["!TR"],
+                years={"from": 2001, "to": None},
+                max_runtime=100,
+                themes=["yilbasi", "!gore"],
+            ),
+            filter_parser.normalize(raw),
+        )
+
+    @unittest.skipUnless(rec.pick_model(), "No local Ollama chat model available")
+    def test_historical_user_prompts_match_the_fixed_json_schema(self):
+        for text, expected_json in CASES:
+            with self.subTest(text=text):
+                actual = filter_parser.extract(text, self.model, {"slot": "mood"})
+                self.assertEqual(expected_json, actual)
+
+
+if __name__ == "__main__":
+    unittest.main()

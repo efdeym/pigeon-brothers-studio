@@ -49,8 +49,13 @@ export interface Filters {
   exclude_themes?: string[];
   exclude_collections?: string[];
   country?: string;
+  countries?: string[];
+  exclude_countries?: string[];
   arthouse?: boolean;
   person?: string;
+  persons?: string[];
+  persons_all?: boolean;
+  directors?: string[];
   person_role?: "cast" | "director";
   max_cert?: string;
 }

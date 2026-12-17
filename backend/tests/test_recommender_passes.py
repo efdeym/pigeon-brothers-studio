@@ -224,6 +224,35 @@ class PassesFilterTests(unittest.TestCase):
             filters,
         )
 
+    def test_multiple_actor_filter_enforces_and_or_semantics(self):
+        both = movie(cast="Cem Yılmaz|Yılmaz Erdoğan|Alex Actor")
+        one = movie(cast="Cem Yılmaz|Alex Actor")
+        filters = {
+            "persons": ["Cem Yılmaz", "Yılmaz Erdoğan"],
+            "persons_all": True,
+            "person_role": "cast",
+        }
+        self.check_passes(True, both, filters)
+        self.check_passes(False, one, filters)
+
+        filters["persons_all"] = False
+        self.check_passes(True, both, filters)
+        self.check_passes(True, one, filters)
+        self.check_passes(False, movie(cast="Alex Actor"), filters)
+
+    def test_director_filter_requires_every_requested_director(self):
+        filters = {"directors": ["Jane Doe", "Other Director"]}
+        self.check_passes(
+            True,
+            movie(director="Jane Doe|Other Director"),
+            filters,
+        )
+        self.check_passes(
+            False,
+            movie(director="Jane Doe"),
+            filters,
+        )
+
     def test_collection_filter_rejects_all_collection_parts_and_title_fallback(self):
         filters = {"exclude_collections": ["Harry Potter"]}
         with patch.object(rec, "_collection_movie_ids", return_value=(671, 672)):
@@ -291,8 +320,27 @@ class PassesFilterTests(unittest.TestCase):
     def test_matching_country_passes(self):
         self.check_passes(True, movie(), {"country": "US"})
 
+    def test_no_country_filter_accepts_movies_from_any_country(self):
+        self.check_passes(True, movie(countries="TR"), {})
+        self.check_passes(True, movie(countries="US"), {})
+
+    def test_multiple_countries_match_any_selected_country(self):
+        filters = {"countries": ["US", "JP"]}
+        self.check_passes(True, movie(countries="JP"), filters)
+        self.check_passes(False, movie(countries="FR"), filters)
+
     def test_missing_country_fails(self):
         self.check_passes(False, movie(countries=None), {"country": "US"})
+
+    def test_excluded_country_rejects_local_and_web_movies(self):
+        filters = {"exclude_countries": ["TR"]}
+        self.check_passes(False, movie(countries="TR"), filters)
+        self.check_passes(
+            False,
+            movie(countries="TR", source="web"),
+            filters,
+        )
+        self.check_passes(True, movie(countries="US"), filters)
 
     def test_actor_match_passes(self):
         self.check_passes(True, movie(), {"person": "Alex Actor"})

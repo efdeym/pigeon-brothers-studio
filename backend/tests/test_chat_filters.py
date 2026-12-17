@@ -289,6 +289,35 @@ class ChatFilterTests(unittest.TestCase):
         self.assertEqual("IS", chat.parse_text("Iceland", GENRES)["filters"]["country"])
         self.assertEqual("IS", chat.parse_text("İzlanda", GENRES)["filters"]["country"])
 
+    def test_turkish_country_negation_is_an_exclusion(self):
+        parsed = chat.parse_text("türk olmasın", GENRES)
+        self.assertEqual({"exclude_countries": ["TR"]}, parsed["filters"])
+        self.assertNotIn("country", parsed["filters"])
+        state = state_for("mood")
+        self.assertTrue(chat.absorb(state, "türk olmasın", "", GENRES, refine=False))
+        self.assertEqual(["TR"], state["filters"]["exclude_countries"])
+        self.assertEqual([], state["moods"])
+
+    def test_legacy_chat_state_without_moods_is_upgraded(self):
+        state = {
+            "flow": "normal",
+            "slot": "mood",
+            "asked": [],
+            "filters": {},
+            "said": [],
+            "intent_checked": True,
+        }
+        result = chat.run("answer", "türk olmasın", "", state, "Turkish", {}, "normal")
+        self.assertEqual(["TR"], result["filters"]["exclude_countries"])
+        self.assertIn("moods", result["state"])
+
+    def test_new_chat_does_not_inherit_country_from_previous_state(self):
+        old_state = chat.new_state("normal")
+        old_state["filters"]["country"] = "TR"
+        result = chat.run("start", "Recommend me a film", "", old_state, "English", {}, "normal")
+        self.assertNotIn("country", result["filters"])
+        self.assertNotIn("countries", result["filters"])
+
     def test_merge_preserves_earlier_filters(self):
         merged = chat.merge(
             {"genres": ["Comedy"], "min_year": 1990},
@@ -303,6 +332,17 @@ class ChatFilterTests(unittest.TestCase):
             },
             merged,
         )
+
+    def test_country_and_countries_filters_replace_each_other(self):
+        self.assertEqual(
+            {"country": "TR"},
+            chat.merge({"countries": ["US", "JP"]}, {"country": "TR"}),
+        )
+        self.assertEqual(
+            {"countries": ["US", "JP"]},
+            chat.merge({"country": "TR"}, {"countries": ["US", "JP"]}),
+        )
+        self.assertEqual({"country"}, chat.ui_slots({"countries": ["US", "JP"]}))
 
     def test_holiday_theme_survives_each_skipped_chat_question(self):
         phrase = "Romantik komedi, yılbaşı temalı"
@@ -797,9 +837,15 @@ class ChatFilterTests(unittest.TestCase):
 
     def test_country_and_era_clear_phrases_remove_existing_filters(self):
         country_state = state_for("country")
-        country_state["filters"] = {"country": "JP"}
+        country_state["filters"] = {
+            "country": "JP",
+            "countries": ["JP"],
+            "exclude_countries": ["TR"],
+        }
         self.assertTrue(chat.absorb(country_state, "Ülke seçmedim", "", GENRES, refine=False))
         self.assertNotIn("country", country_state["filters"])
+        self.assertNotIn("countries", country_state["filters"])
+        self.assertNotIn("exclude_countries", country_state["filters"])
         self.assertEqual([], country_state["said"])
 
         era_state = state_for("era")

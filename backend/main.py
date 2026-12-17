@@ -2,6 +2,7 @@
 
 import datetime
 import json
+import logging
 import random
 import time
 
@@ -19,6 +20,7 @@ import vibes
 from config import EMBED_MODEL, KEEP_ALIVE, OMDB_API_KEY
 
 app = FastAPI(title="Pigeon Brothers Studio")
+logger = logging.getLogger(__name__)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -41,13 +43,26 @@ class Filters(BaseModel):
     genres_all: bool = False       # True: seçilen türlerin HEPSİ gerekli
     arthouse: bool = False
     country: str | None = None
+    countries: list[str] = []
+    exclude_countries: list[str] = []
     person: str | None = None
+    persons: list[str] = []
+    persons_all: bool = True
+    directors: list[str] = []
     person_role: str | None = None
     max_cert: str | None = None
 
 
 def active(f: Filters) -> dict:
-    return {k: v for k, v in f.model_dump().items() if v}
+    values = f.model_dump()
+    return {
+        key: value for key, value in values.items()
+        if (
+            bool(values.get("persons"))
+            if key == "persons_all"
+            else value
+        )
+    }
 
 
 class RecommendIn(BaseModel):
@@ -185,9 +200,23 @@ def chat_endpoint(body: ChatIn):
     lang = rec.detect_lang(body.text) or body.lang or "English"
     try:
         return chat.run(body.action, body.text, body.chip_id, body.state, lang,
-                        active(body.ui_filters), body.flow)
-    except Exception as err:  # noqa: BLE001
-        raise HTTPException(503, f"Film index not ready: run python ingest.py ({err})") from err
+                        active(body.ui_filters), body.flow, strict_structured=True)
+    except chat.StructuredFilterError as err:
+        logger.exception("Structured chat filter extraction failed")
+        detail = (
+            "Filtreleri şu anda anlayamıyorum. Lütfen biraz sonra tekrar dene."
+            if lang == "Turkish" else
+            "I couldn't understand the filters just now. Please try again."
+        )
+        raise HTTPException(503, detail) from err
+    except Exception:
+        logger.exception("Chat request failed")
+        detail = (
+            "Sohbet isteği işlenemedi. Lütfen tekrar dene."
+            if lang == "Turkish" else
+            "I couldn't process that chat message. Please try again."
+        )
+        raise HTTPException(500, detail) from None
 
 
 @app.post("/api/recommend")
@@ -312,9 +341,31 @@ def recommend(body: RecommendIn):
         raise HTTPException(
             503, "Seri filtresi doğrulanamadı. Lütfen tekrar deneyin."
         ) from err
-    except Exception as err:  # noqa: BLE001
-        raise HTTPException(503, f"Film index not ready: run python ingest.py ({err})") from err
+    except Exception:
+        logger.exception("Recommendation search failed")
+        detail = (
+            "Film arşivine şu anda erişemiyorum. Lütfen tekrar dene."
+            if lang == "Turkish" else
+            "I couldn't access the film library just now. Please try again."
+        )
+        raise HTTPException(503, detail) from None
     if not cands:
+        if (
+            filters.get("persons")
+            and len(filters["persons"]) > 1
+            and filters.get("persons_all", True)
+        ):
+            raise HTTPException(404, {
+                "code": "ACTORS_NO_COMMON_MOVIES",
+                "actors": filters["persons"],
+                "web": web_note,
+                "relaxed": bool(dropped),
+                "dropped": dropped,
+                **(
+                    {"unrecognized_exclusions": unrecognized_exclusions}
+                    if unrecognized_exclusions else {}
+                ),
+            })
         if filters.get("required_themes"):
             raise HTTPException(404, {
                 "code": "THEME_NO_MATCH",
@@ -325,7 +376,7 @@ def recommend(body: RecommendIn):
                     if unrecognized_exclusions else {}
                 ),
                 "relaxable": [
-                    "genres", "min_year", "max_year", "country", "max_cert",
+                    "genres", "min_year", "max_year", "country", "countries", "max_cert",
                     "max_runtime", "min_rating", "person",
                 ],
             })
@@ -377,6 +428,18 @@ def recommend(body: RecommendIn):
         effective_filters.pop(key, None)
     picks = [pick for pick in picks if rec.passes(pick, effective_filters)]
     if not picks:
+        if (
+            effective_filters.get("persons")
+            and len(effective_filters["persons"]) > 1
+            and effective_filters.get("persons_all", True)
+        ):
+            raise HTTPException(404, {
+                "code": "ACTORS_NO_COMMON_MOVIES",
+                "actors": effective_filters["persons"],
+                "web": web_note,
+                "relaxed": bool(dropped),
+                "dropped": dropped,
+            })
         raise HTTPException(404, {
             "code": "NO_MATCH",
             "web": web_note,
@@ -415,8 +478,16 @@ def recommend(body: RecommendIn):
                 p,
                 i,
                 required_actor=effective_filters["person"]
-                if effective_filters.get("person_role") == "cast" else None,
+                if effective_filters.get("person_role") == "cast"
+                and not effective_filters.get("persons") else None,
                 lang=lang,
+                **(
+                    {"required_actors": effective_filters["persons"]}
+                    if effective_filters.get("person_role") == "cast"
+                    and effective_filters.get("persons")
+                    and effective_filters.get("persons_all", True)
+                    else {}
+                ),
             )
             for i, p in enumerate(picks)
         ],
