@@ -49,6 +49,7 @@ export interface Filters {
   required_themes?: string[];
   exclude_themes?: string[];
   exclude_collections?: string[];
+  exclude_people?: string[];
   country?: string;
   countries?: string[];
   exclude_countries?: string[];

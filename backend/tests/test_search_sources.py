@@ -31,11 +31,39 @@ def candidate(title_id, score=0.9, source=None, genres="Comedy"):
 
 
 class SearchSourceTests(unittest.TestCase):
+    @staticmethod
+    def _mock_local_index(tmdb_ids):
+        ids = [f"movie-{tid}" for tid in tmdb_ids]
+        metas = [
+            {
+                "id": f"movie-{tid}",
+                "tmdb_id": tid,
+                "title": f"Local Film {tid}",
+                "year": 2020,
+                "genres": "Comedy",
+                "cast": "",
+                "director": "",
+                "countries": "US",
+                "country_names": "United States",
+                "collection_id": 0,
+                "collection_name": "",
+                "_p": "",
+                "_t": f"local film {tid}",
+                "_o": "",
+            }
+            for tid in tmdb_ids
+        ]
+        docs = ["" for _ in tmdb_ids]
+        mat = rec.np.ones((len(tmdb_ids), 2), dtype=rec.np.float32)
+        pos = {mid: i for i, mid in enumerate(ids)}
+        return rec.Index(ids, metas, docs, mat, pos)
+
     def setUp(self):
         self.old_index = rec._index
         self.old_imdb = rec._imdb
         self.addCleanup(setattr, rec, "_index", self.old_index)
         self.addCleanup(setattr, rec, "_imdb", self.old_imdb)
+        rec._index = self._mock_local_index([1, 2, 42, 43, 44, 88, 671, 910])
         rec._holiday_keyword_ids.cache_clear()
         self.addCleanup(rec._holiday_keyword_ids.cache_clear)
         rec._halloween_keyword_id.cache_clear()
@@ -220,7 +248,7 @@ class SearchSourceTests(unittest.TestCase):
         request.assert_not_called()
 
     def test_collection_filter_fails_explicitly_without_tmdb(self):
-        with patch.object(rec, "TMDB_API_KEY", ""), patch.object(
+        with patch.object(rec, "_index", None), patch.object(rec, "TMDB_API_KEY", ""), patch.object(
             rec, "is_online", return_value=True
         ), patch.object(rec, "tmdb_get") as request:
             with self.assertRaisesRegex(rec.CollectionLookupError, "cannot safely exclude"):
