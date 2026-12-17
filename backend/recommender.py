@@ -8,6 +8,8 @@ import re
 import socket
 import time
 import unicodedata
+import csv
+from pathlib import Path
 from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -21,6 +23,11 @@ from config import (
     CHAT_MODELS, CHROMA_DIR, COLLECTION, EMBED_MODEL, EXTRAS_PATH, IMDB_CACHE_PATH,
     KEEP_ALIVE, OMDB_API_KEY, POSTER_DIR, TMDB_API_KEY,
 )
+try:
+    import config as _config
+    DATA_DIR = getattr(_config, "DATA_DIR", Path(__file__).resolve().parent / "data")
+except ImportError:
+    DATA_DIR = Path(__file__).resolve().parent / "data"
 
 try:
     from ddgs import DDGS
@@ -80,6 +87,9 @@ THEMES = {
     "cadi": (r"\b(cadi\w*|witch\w*)\b", r"\b(witch\w*|cadi\w*)"),
     "dogaustu": (r"\b(dogaustu\w*|paranormal|supernatural)\b",
                  r"\b(paranormal|supernatural|ghosts?|spirits?|haunt\w*|possess\w*|demons?|exorcis\w*)\b"),
+    "gore": (r"\b(kanli\w*|gore|gory|bloody|violent\w*|violence|graphic)\b",
+             r"\b(gore|gory|bloody|blood|splatter|slasher|massacre|mutilat\w*|brutal\w*|"
+             r"violent\w*|violence|graphic violence)\b"),
 }
 
 COUNTRY_NAMES = {
@@ -142,6 +152,7 @@ _imdb: dict | None = None
 _has_certs = False
 _online = (0.0, False)
 _genres: tuple[dict, dict] | None = None
+_catalog_keywords: dict[str, str] | None = None
 
 
 # ---------- small helpers ----------
@@ -153,6 +164,75 @@ def norm_text(s: str) -> str:
 
 def split(s) -> list[str]:
     return [x for x in (s or "").split("|") if x]
+
+
+def _catalog_keyword_text(tmdb_id) -> str:
+    global _catalog_keywords
+    if _catalog_keywords is None:
+        mapping = {}
+        for name in ("tmdb_5000_movies.csv", "tr_movies.csv"):
+            path = DATA_DIR / name
+            if not path.exists():
+                continue
+            try:
+                with path.open("r", encoding="utf-8", newline="") as handle:
+                    for row in csv.DictReader(handle):
+                        try:
+                            mid = str(int(float(row.get("id", 0))))
+                        except (TypeError, ValueError):
+                            continue
+                        raw = row.get("keywords", "")
+                        try:
+                            values = json.loads(raw) if raw.startswith("[") else []
+                        except (json.JSONDecodeError, TypeError):
+                            values = []
+                        keywords = "|".join(
+                            str(item.get("name", ""))
+                            for item in values
+                            if isinstance(item, dict)
+                        )
+                        if keywords:
+                            mapping[mid] = norm_text(keywords)
+            except OSError:
+                continue
+        _catalog_keywords = mapping
+    try:
+        key = str(int(float(tmdb_id)))
+    except (TypeError, ValueError):
+        key = ""
+    return _catalog_keywords.get(key, "")
+
+
+def content_tags(m: dict) -> set[str]:
+    explicit = m.get("_content_tags")
+    if explicit:
+        if isinstance(explicit, str):
+            return {norm_text(x) for x in explicit.split("|") if x}
+        if isinstance(explicit, (list, tuple, set)):
+            return {norm_text(str(x)) for x in explicit if x}
+
+    genres = {norm_text(g) for g in split(m.get("genres"))}
+    keywords = norm_text(
+        " ".join(filter(None, (
+            str(m.get("keywords") or ""),
+            str(m.get("_k") or ""),
+        )))
+    )
+    tags = set()
+    if "horror" in genres:
+        tags.add("horror")
+    if re.search(
+        r"\b(ghost|witch|curse|demon|zombie|vampire|paranormal|supernatural|possessed?|haunted)\b",
+        keywords,
+    ):
+        tags.add("horror")
+    if re.search(
+        r"\b(gore|gory|bloody|blood|splatter|slasher|massacre|mutilat\w*|brutal\w*|"
+        r"violent\w*|violence|graphic violence)\b",
+        keywords,
+    ):
+        tags.add("gore")
+    return tags
 
 
 def norm_cert(c: str) -> str:
@@ -238,11 +318,15 @@ def index() -> Index:
         metas = []
         for tid, m, doc in zip(res["ids"], res["metadatas"], res["documents"]):
             e = extras.get(tid, {})
+            keyword_text = norm_text(str(m.get("keywords") or "")) or _catalog_keyword_text(m.get("tmdb_id"))
+            explicit_tags = norm_text(str(m.get("content_tags") or ""))
             metas.append({
                 **m, "id": tid, "imdb_id": e.get("imdb_id", ""), "cert": norm_cert(e.get("cert", "")),
                 "_p": norm_text(f"{m.get('director', '')}|{m.get('cast', '')}"),
                 "_t": norm_text(m.get("title", "")),
                 "_o": norm_text(doc or ""),
+                "_k": keyword_text,
+                "_content_tags": explicit_tags,
             })
         _has_certs = any(m["cert"] for m in metas)
         ids = list(res["ids"])
@@ -557,13 +641,22 @@ def passes(m: dict, f: dict) -> bool:
     genres = {g.lower() for g in split(m.get("genres"))}
     if f.get("genres") and not genres & {g.lower() for g in f["genres"]}:
         return False
-    if f.get("exclude_genres") and genres & {g.lower() for g in f["exclude_genres"]}:
+    excluded_genres = {g.lower() for g in f.get("exclude_genres", [])}
+    tags = content_tags(m)
+    if "horror" in excluded_genres and ("horror" in tags or "horror" in genres):
+        return False
+    if excluded_genres & genres:
         return False
     themes = f.get("exclude_themes")
     if themes:
-        txt = m.get("_o") or norm_text(m.get("overview", ""))
-        if any(re.search(THEMES[t][1], txt) for t in themes if t in THEMES):
-            return False
+        for theme in themes:
+            if theme == "gore":
+                if "gore" in tags:
+                    return False
+                continue
+            txt = m.get("_k") or m.get("_o") or norm_text(m.get("overview", ""))
+            if theme in THEMES and re.search(THEMES[theme][1], txt):
+                return False
     if web:  # country, person and age rating were already applied by TMDB
         return True
     if f.get("country") and f["country"] not in split(m.get("countries")):

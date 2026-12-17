@@ -4,7 +4,6 @@ import datetime
 import random
 import time
 
-import numpy as np
 import ollama
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware

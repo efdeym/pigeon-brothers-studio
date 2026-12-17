@@ -109,6 +109,12 @@ MOOD_ARCH = {
 # ---------- rule-based understanding (accent-free words) ----------
 NEG = {"olmasin", "degil", "istemiyorum", "istemem", "sevmem", "sevmiyorum", "haric", "no", "not",
        "without", "except", "avoid", "dont"}
+VIOLENCE_AVERSION = re.compile(
+    r"\b(?:not\s+(?:(?:too|very|overly|that)\s+)?(?:violent|violence|gore|gory|graphic|bloody)|"
+    r"not\s+too\s+much\s+violence|less\s+(?:violent|violence|gory|graphic|bloody)|"
+    r"siddet(?:li)?(?:\s+(?:istemiyorum|olmasin|olmasin|haric|disinda))|"
+    r"(?:ser\w+\s+)?kanli\s+(?:sahne(?:ler)?\w*|film(?:ler)?\w*))\b"
+)
 GENRE_WORDS = {
     "comedy": "Comedy", "komedi": "Comedy", "drama": "Drama", "dram": "Drama", "thriller": "Thriller",
     "gerilim": "Thriller", "bilim kurgu": "Science Fiction", "science fiction": "Science Fiction",
@@ -237,6 +243,35 @@ COUNTRY_WORDS = {
 }
 
 
+def _genre_pattern(word: str) -> str:
+    suffixes = TURKISH_GENRE_SUFFIXES.get(word, ())
+    suffix_pattern = f"(?:{'|'.join(re.escape(suffix) for suffix in suffixes)})?" if suffixes else ""
+    return rf"\b{re.escape(word)}{suffix_pattern}\b"
+
+
+def _negative_phrases(n: str, existing: list[str]) -> list[str]:
+    phrases = list(existing)
+    for match in re.finditer(
+        r"\b(?:istemiyorum|istemez|istemem|sevmem|sevmiyorum|haric|disinda|olmayan|olmasin|"
+        r"not|no|without|except|avoid)\s+([a-zA-ZçğıöşüÇĞİÖŞÜ]+(?:\s+[a-zA-ZçğıöşüÇĞİÖŞÜ]+){0,2})",
+        n,
+        re.I,
+    ):
+        phrases.append(norm_text(match.group(1)).strip())
+    return list(dict.fromkeys(phrases))
+
+
+def _genres_for_negative_phrase(phrase: str, genre_names: list[str]) -> set[str]:
+    phrase = norm_text(phrase)
+    found = set()
+    for alias, genre in GENRE_WORDS.items():
+        if genre not in genre_names:
+            continue
+        if re.fullmatch(_genre_pattern(alias), phrase):
+            found.add(genre)
+    return found
+
+
 def parse_text(text: str, genre_names: list[str]) -> dict:
     n = norm_text(text)
     tokens = re.findall(r"[\w+'-]+", n)
@@ -244,15 +279,54 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
     hits: set[str] = set()
 
     inc, exc = set(), set()
-    for word, genre in GENRE_WORDS.items():
-        if genre not in genre_names:
-            continue
-        suffixes = TURKISH_GENRE_SUFFIXES.get(word, ())
-        suffix_pattern = f"(?:{'|'.join(re.escape(suffix) for suffix in suffixes)})?" if suffixes else ""
-        for m in re.finditer(rf"\b{re.escape(word)}{suffix_pattern}\b", n):
-            i = len(re.findall(r"[\w+'-]+", n[: m.start()]))
-            window = tokens[max(0, i - 2): i + len(word.split()) + 3]
-            (exc if NEG & set(window) else inc).add(genre)
+    # Separate clauses to prevent negation leaking into unrelated genre preferences.
+    clauses = re.split(r"[,;.!?]+|\b(?:ama|fakat|ancak|lakin|but|however)\b", n)
+
+    for clause in clauses:
+        clause_tokens = re.findall(r"[\w+'-]+", clause)
+        for word, genre in GENRE_WORDS.items():
+            if genre not in genre_names:
+                continue
+            for m in re.finditer(_genre_pattern(word), clause):
+                i = len(re.findall(r"[\w+'-]+", clause[: m.start()]))
+                window = clause_tokens[max(0, i - 2): i + len(word.split()) + 3]
+                (exc if NEG & set(window) else inc).add(genre)
+
+    # Handle explicit genre replacement in English and Turkish.
+    genre_replacement = re.search(r"\b(instead of|yerine)\b", n)
+    if genre_replacement:
+        left = n[:genre_replacement.start()]
+        right = n[genre_replacement.end():]
+        if genre_replacement.group(1) == "instead of":
+            preferred_text, replaced_text = left, right
+        else:
+            preferred_text, replaced_text = right, left
+
+        preferred_genres, replaced_genres = set(), set()
+        for word, genre in GENRE_WORDS.items():
+            if genre not in genre_names:
+                continue
+            pattern = _genre_pattern(word)
+            if re.search(pattern, preferred_text):
+                preferred_genres.add(genre)
+            if re.search(pattern, replaced_text):
+                replaced_genres.add(genre)
+
+        if preferred_genres and replaced_genres:
+            inc -= replaced_genres
+            inc |= preferred_genres
+            exc |= replaced_genres
+            exc -= preferred_genres
+
+    for phrase in _negative_phrases(n, []):
+        exc.update(_genres_for_negative_phrase(phrase, genre_names))
+
+    if re.search(r"\b(?:rom[\s-]?com|romantik\s+komedi|romantic\s+comedy)\b", n):
+        if "Comedy" in genre_names:
+            inc.add("Comedy")
+        if "Romance" in genre_names:
+            inc.add("Romance")
+
     inc -= exc
     if inc:
         f["genres"] = sorted(inc)
@@ -265,8 +339,13 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
             i = len(re.findall(r"[\w+'-]+", n[: m.start()]))
             if NEG & set(tokens[max(0, i - 2): i + 6]):
                 exc_themes.add(key)
+    if VIOLENCE_AVERSION.search(n):
+        exc_themes.add("gore")
     if exc_themes:
         f["exclude_themes"] = sorted(exc_themes)
+
+    if re.search(r"\b(yilbasi\w*|christmas|xmas|new\s*year\w*|noel\w*)\b", n):
+        f["required_themes"] = ["yilbasi"]
 
     clear = set()
     if re.search(r"\b(secmedim|istemedim|onemli degil|fark etmez|yanlis)\b", n):
@@ -400,7 +479,12 @@ def describe(new: dict, old: dict, tr: bool, unsupported=None, rating_source=Non
     if ch("max_cert"):
         parts.append(f"yaş sınırı en fazla {new['max_cert']}" if tr else f"age rating up to {new['max_cert']}")
     if ch("genres"):
-        parts.append(("tür: " if tr else "genre: ") + _g(new["genres"], tr))
+        names = _g(new["genres"], tr)
+        if tr and len(new["genres"]) == 2:
+            names = " + ".join(GENRE_TR.get(x, x) for x in new["genres"])
+        elif len(new["genres"]) == 2:
+            names = " + ".join(new["genres"])
+        parts.append(("tür: " if tr else "genre: ") + names)
     if ch("exclude_genres"):
         parts.append(f"{_g(new['exclude_genres'], tr)} olmasın" if tr else f"no {_g(new['exclude_genres'], tr)}")
     if ch("exclude_themes"):
@@ -626,6 +710,25 @@ def run(action: str, text: str, chip_id: str, state: dict, lang: str, ui: dict, 
     i = 1 if tr else 0
     genres = rec.facets()["genres"]
     st = new_state(flow) if (action == "start" or not state) else state
+    # Keep chat-derived filters across turns while letting active UI values win.
+    # Track the UI snapshot that produced this state.  Filters present in that
+    # snapshot but absent in the next one were removed in the panel, so remove
+    # them instead of silently restoring them from chat state.
+    chat_filters = dict(st.get("filters", {}))
+    previous_ui_keys = set(st.get("ui_filter_keys", []))
+    active_ui_keys = {k for k, v in ui.items() if v not in (None, "", False, [], {})}
+    removed_ui_keys = previous_ui_keys - active_ui_keys
+    for key in removed_ui_keys:
+        chat_filters.pop(key, None)
+    if "genres" in ui:
+        selected_genres = ui.get("genres")
+        if selected_genres:
+            chat_filters["genres"] = sorted(set(selected_genres))
+        else:
+            chat_filters.pop("genres", None)
+    st["filters"] = chat_filters
+    st["ui_filter_keys"] = sorted(active_ui_keys)
+
     text = (text or "").strip()
     if action == "pick":
         return respond(st, tr, True, "", ui)

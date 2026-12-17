@@ -123,6 +123,26 @@ def doc_text(r) -> str:
     )
 
 
+def content_tags(row) -> str:
+    genres = {re.sub(r"[^a-z]+", "", value.casefold()) for value in row.genres.split("|") if value}
+    keywords = row.keywords.casefold()
+    tags = set()
+    if "horror" in genres:
+        tags.add("horror")
+    if re.search(
+        r"\b(ghost|witch|curse|demon|zombie|vampire|paranormal|supernatural|possessed?|haunted)\b",
+        keywords,
+    ):
+        tags.add("horror")
+    if re.search(
+        r"\b(gore|gory|bloody|blood|splatter|slasher|massacre|mutilat\w*|brutal\w*|"
+        r"violent\w*|violence|graphic violence)\b",
+        keywords,
+    ):
+        tags.add("gore")
+    return "|".join(sorted(tags))
+
+
 def embed(texts: list[str]) -> list[list[float]]:
     return ollama.embed(model=EMBED_MODEL, input=texts)["embeddings"]
 
@@ -166,6 +186,8 @@ def main() -> None:
                     "language": r.language,
                     "countries": r.countries,
                     "country_names": r.country_names,
+                    "keywords": r.keywords,
+                    "content_tags": content_tags(r),
                 }
                 for r in chunk
             ],

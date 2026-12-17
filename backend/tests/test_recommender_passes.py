@@ -179,6 +179,43 @@ class PassesFilterTests(unittest.TestCase):
             has_certs=False,
         )
 
+    def test_horror_keyword_tag_excludes_horror_averse_family_film(self):
+        horror_tags = movie(
+            genres="Animation|Family",
+            keywords="witch|curse|ghost",
+        )
+        self.check_passes(False, horror_tags, {"exclude_genres": ["Horror"]})
+
+    def test_gore_is_excluded_by_explicit_keywords_not_overview_only(self):
+        violent = movie(
+            genres="Drama",
+            keywords="violence|massacre",
+            overview="A tense drama.",
+        )
+        family_text_only = movie(
+            genres="Drama",
+            keywords="family",
+            overview="A violent tragedy with a peaceful ending.",
+        )
+        self.check_passes(False, violent, {"exclude_themes": ["gore"]})
+        self.check_passes(True, family_text_only, {"exclude_themes": ["gore"]})
+
+    def test_cin_theme_is_excluded_but_country_remains_separate(self):
+        jinn = movie(
+            genres="Fantasy",
+            countries="US",
+            overview="A family meets a djinn and a genie.",
+        )
+        china = movie(
+            genres="Drama",
+            countries="CN",
+            overview="A story about a Chinese family.",
+        )
+        self.check_passes(False, jinn, {"exclude_themes": ["cin"]})
+        self.check_passes(True, china, {"exclude_themes": ["cin"]})
+        self.check_passes(False, china, {"country": "US"})
+        self.check_passes(True, china, {"country": "CN"})
+
     def test_r_limit_allows_r(self):
         self.check_passes(True, movie(cert="R"), {"max_cert": "R"})
 

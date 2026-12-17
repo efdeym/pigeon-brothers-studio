@@ -49,13 +49,34 @@ export default function FilterPanel(p: Props) {
         onChange={p.setYears}
       />
 
-      <label className={lab}>
-        Genre
-        <select className={sel} value={f.genres?.[0] ?? ""} onChange={(e) => p.setFilter("genres", e.target.value ? [e.target.value] : undefined)}>
-          <option value="">Any genre</option>
-          {facets?.genres.map((g) => <option key={g} value={g}>{g}</option>)}
-        </select>
-      </label>
+      <div>
+        <span className={lab}>Genre</span>
+        <div className="mt-1 flex flex-wrap gap-2">
+          {Array.from(new Set([...(facets?.genres ?? []), ...(f.genres ?? [])])).map((genre) => {
+            const selected = (f.genres ?? []).includes(genre);
+            return (
+              <button
+                key={genre}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => {
+                  const next = selected
+                    ? (f.genres ?? []).filter((value) => value !== genre)
+                    : [...(f.genres ?? []), genre];
+                  p.setFilter("genres", next.length ? next : undefined);
+                }}
+                className={`rounded-sm border px-2 py-1 text-sm ${
+                  selected
+                    ? "border-amber bg-amber text-black"
+                    : "border-gold/40 bg-black text-cream/80 hover:border-gold"
+                }`}
+              >
+                {genre}
+              </button>
+            );
+          })}
+        </div>
+      </div>
       <label className={lab}>
         Avoid genre
         <select className={sel} value={f.exclude_genres?.[0] ?? ""} onChange={(e) => p.setFilter("exclude_genres", e.target.value ? [e.target.value] : undefined)}>
