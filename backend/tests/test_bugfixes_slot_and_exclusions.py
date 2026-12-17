@@ -352,7 +352,7 @@ class NegativeConstraintsAndFranchiseTests(unittest.TestCase):
             with self.assertRaises(main.HTTPException) as ctx:
                 main.recommend(body)
         self.assertEqual(422, ctx.exception.status_code)
-        self.assertEqual("UNRESOLVED_EXCLUSION", ctx.exception.detail["code"])
+        self.assertEqual("UNRESOLVED_EXCLUSIONS", ctx.exception.detail["code"])
         self.assertEqual(["Nonexistent Mystery Saga"], ctx.exception.detail["unresolved_collections"])
 
         # Ambiguous typo on local person exclusion also requests clarification instead of silently continuing
@@ -369,7 +369,7 @@ class NegativeConstraintsAndFranchiseTests(unittest.TestCase):
             with self.assertRaises(main.HTTPException) as ctx2:
                 main.recommend(body_typo)
         self.assertEqual(422, ctx2.exception.status_code)
-        self.assertEqual("UNRESOLVED_EXCLUSION", ctx2.exception.detail["code"])
+        self.assertEqual("UNRESOLVED_EXCLUSIONS", ctx2.exception.detail["code"])
         self.assertEqual("Kristen Stewart", ctx2.exception.detail["suggestions"]["Kristen Stwart"])
 
     def test_tmdb_never_recommends_movies_outside_local_dataset(self):

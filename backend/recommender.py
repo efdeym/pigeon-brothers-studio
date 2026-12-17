@@ -1,4 +1,8 @@
-import ast
+"""Local search (numpy) + optional TMDB web search. Metadata templates explain picks."""
+
+from __future__ import annotations
+from functools import lru_cache
+
 import json
 import math
 import re
@@ -6,10 +10,11 @@ import socket
 import time
 import atexit
 import unicodedata
+import csv
+from pathlib import Path
 from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher, get_close_matches
-from functools import lru_cache
 
 import chromadb
 import numpy as np
@@ -20,6 +25,11 @@ from config import (
     CHAT_MODELS, CHROMA_DIR, COLLECTION, EMBED_MODEL, EXTRAS_PATH, IMDB_CACHE_PATH,
     KEEP_ALIVE, OMDB_API_KEY, POSTER_DIR, TMDB_API_KEY,
 )
+try:
+    import config as _config
+    DATA_DIR = getattr(_config, "DATA_DIR", Path(__file__).resolve().parent / "data")
+except ImportError:
+    DATA_DIR = Path(__file__).resolve().parent / "data"
 
 TRANSLATION_CACHE_PATH = IMDB_CACHE_PATH.with_name("translations.json")
 
@@ -46,7 +56,13 @@ FAMILY_GENRE_ID = 10751
 HARD = {
     "max_cert",
     "country",
+    "countries",
+    "exclude_countries",
     "person",
+    "persons",
+    "exclude_persons",
+    "exclude_person_movie_ids",
+    "directors",
     "exclude_people",
     "exclude_genres",
     "exclude_themes",
@@ -188,6 +204,7 @@ TR_WORDS = {
     "dizi", "izlemek", "türk", "aile", "komik", "korku", "ben", "bana", "öner",
     "oner", "ne", "nasıl", "nasil", "romantik", "komedi", "yilbasi", "film",
     "filmi", "filmler", "bir", "ve", "temali", "guzel", "cok", "icin", "olan",
+    "naptin", "oynasin", "oynadigi", "cadilar", "bayrami", "turkiye", "turk",
 }
 EN_WORDS = {
     "the", "is", "are", "what", "want", "movie", "movies", "film", "films",
@@ -201,29 +218,44 @@ EN_STOP = {"the", "and", "with", "that", "this", "for", "you", "your", "because"
 TR_STOP = {"ve", "bir", "bu", "ile", "için", "gibi", "olan", "daha", "ama", "çok"}
 
 
-# ---------- module state ----------
-# NOT: Bu blok yapıştırdığın dosyada yoktu; kodun kullandığı global'lerden türetildi.
-# Orijinalinde zaten tanımlıysa (özellikle _client / _ollama_client / Index) bunları sil.
+CHOOSE_PROMPT = """Select <<COUNT>> films matching the viewer.
+
+Request: <<SAID>>
+Taste: <<TASTE>>
+
+Films:
+<<CANDIDATES>>
+
+Choose the <<COUNT>> best matches. Return JSON only:
+{"picks": [{"id": "..."}]}
+
+Use only candidate ids. Never invent facts."""
+
+INTRO = {"Turkish": "Senin için seçtiklerim:", "English": "Here's tonight's programme:"}
+
+
 @dataclass
 class Index:
-    ids: list
-    metas: list
-    overviews: list
+    ids: list[str]
+    metas: list[dict]
+    overviews: list[str]
     matrix: np.ndarray
-    pos: dict
+    pos: dict[str, int]
 
 
-_client = chromadb.PersistentClient(path=str(CHROMA_DIR))
+_client = chromadb.PersistentClient(path=CHROMA_DIR)
 _ollama_client = ollama.Client()
+
+atexit.register(_ollama_client.close)
 _index: Index | None = None
-_has_certs = False
 _facets: dict | None = None
-_genres: tuple | None = None
 _people: list | None = None
 _imdb: dict | None = None
-_online: tuple[float, bool] = (0.0, False)
-_catalog_keywords: dict[str, str] | None = None
+_has_certs = False
+_online = (0.0, False)
+_genres: tuple[dict, dict] | None = None
 _translations: dict | None = None
+_catalog_keywords: dict[str, str] | None = None
 
 
 # ---------- small helpers ----------
@@ -235,6 +267,75 @@ def norm_text(s: str) -> str:
 
 def split(s) -> list[str]:
     return [x for x in (s or "").split("|") if x]
+
+
+def _catalog_keyword_text(tmdb_id) -> str:
+    global _catalog_keywords
+    if _catalog_keywords is None:
+        mapping = {}
+        for name in ("tmdb_5000_movies.csv", "tr_movies.csv"):
+            path = DATA_DIR / name
+            if not path.exists():
+                continue
+            try:
+                with path.open("r", encoding="utf-8", newline="") as handle:
+                    for row in csv.DictReader(handle):
+                        try:
+                            mid = str(int(float(row.get("id", 0))))
+                        except (TypeError, ValueError):
+                            continue
+                        raw = row.get("keywords", "")
+                        try:
+                            values = json.loads(raw) if raw.startswith("[") else []
+                        except (json.JSONDecodeError, TypeError):
+                            values = []
+                        keywords = "|".join(
+                            str(item.get("name", ""))
+                            for item in values
+                            if isinstance(item, dict)
+                        )
+                        if keywords:
+                            mapping[mid] = norm_text(keywords)
+            except OSError:
+                continue
+        _catalog_keywords = mapping
+    try:
+        key = str(int(float(tmdb_id)))
+    except (TypeError, ValueError):
+        key = ""
+    return _catalog_keywords.get(key, "")
+
+
+def content_tags(m: dict) -> set[str]:
+    explicit = m.get("_content_tags")
+    if explicit:
+        if isinstance(explicit, str):
+            return {norm_text(x) for x in explicit.split("|") if x}
+        if isinstance(explicit, (list, tuple, set)):
+            return {norm_text(str(x)) for x in explicit if x}
+
+    genres = {norm_text(g) for g in split(m.get("genres"))}
+    keywords = norm_text(
+        " ".join(filter(None, (
+            str(m.get("keywords") or ""),
+            str(m.get("_k") or ""),
+        )))
+    )
+    tags = set()
+    if "horror" in genres:
+        tags.add("horror")
+    if re.search(
+        r"\b(ghost|witch|curse|demon|zombie|vampire|paranormal|supernatural|possessed?|haunted)\b",
+        keywords,
+    ):
+        tags.add("horror")
+    if re.search(
+        r"\b(gore|gory|bloody|blood|splatter|slasher|massacre|mutilat\w*|brutal\w*|"
+        r"violent\w*|violence|graphic violence)\b",
+        keywords,
+    ):
+        tags.add("gore")
+    return tags
 
 
 def norm_cert(c: str) -> str:
@@ -267,11 +368,14 @@ def is_online() -> bool:
 
 
 def detect_lang(text: str) -> str | None:
-    if TR_CHARS.search(text):
-        return "Turkish"
-    words = re.findall(r"[a-zçğıöşü]+", text.lower())
-    tr = sum(w in TR_WORDS for w in words)
-    en = sum(w in EN_WORDS for w in words)
+    words = [
+        norm_text(word)
+        for word in re.findall(r"[a-zçğıöşü]+", text.lower())
+    ]
+    tr_words = {norm_text(word) for word in TR_WORDS}
+    en_words = {norm_text(word) for word in EN_WORDS}
+    tr = sum(word in tr_words for word in words)
+    en = sum(word in en_words for word in words)
     return "Turkish" if tr > en else "English" if en > tr and en else None
 
 
@@ -442,6 +546,8 @@ def index() -> Index:
         metas = []
         for tid, m, doc in zip(res["ids"], res["metadatas"], res["documents"]):
             e = extras.get(tid, {})
+            keyword_text = norm_text(str(m.get("keywords") or "")) or _catalog_keyword_text(m.get("tmdb_id"))
+            explicit_tags = norm_text(str(m.get("content_tags") or ""))
             metas.append({
                 **m, "id": tid, "imdb_id": e.get("imdb_id", ""), "cert": norm_cert(e.get("cert", "")),
                 "collection_id": int(m.get("collection_id") or e.get("collection_id") or 0),
@@ -449,6 +555,8 @@ def index() -> Index:
                 "_p": norm_text(f"{m.get('director', '')}|{m.get('cast', '')}"),
                 "_t": norm_text(m.get("title", "")),
                 "_o": norm_text(doc or ""),
+                "_k": keyword_text,
+                "_content_tags": explicit_tags,
             })
         _has_certs = any(m["cert"] for m in metas)
         ids = list(res["ids"])
@@ -534,30 +642,159 @@ class CollectionLookupError(RuntimeError):
     pass
 
 
+class PersonLookupError(RuntimeError):
+    pass
+
+
+@lru_cache(maxsize=256)
+def excluded_person_movie_ids(person_name: str) -> tuple[str, tuple[int, ...]]:
+    query = person_name.strip()
+    if not query:
+        raise PersonLookupError("Excluded actor name is empty")
+    status = web_status()
+    if status != "ok":
+        raise PersonLookupError(
+            f"TMDB is {status}; cannot safely verify excluded actor {query!r}"
+        )
+
+    try:
+        results = tmdb_get("/search/person", query=query).get("results", [])
+        matches = [
+            person for person in results
+            if person.get("id") is not None
+            and norm_text(str(person.get("name") or "")) == norm_text(query)
+        ]
+        if not matches:
+            raise PersonLookupError(
+                f"TMDB could not identify excluded actor {query!r}"
+            )
+
+        movie_ids = set()
+        for person in matches:
+            credits = tmdb_get(f"/person/{int(person['id'])}/movie_credits")
+            cast = credits.get("cast")
+            if not isinstance(cast, list):
+                raise PersonLookupError(
+                    f"TMDB returned invalid movie credits for {query!r}"
+                )
+            movie_ids.update(
+                int(movie["id"])
+                for movie in cast
+                if isinstance(movie, dict)
+                and movie.get("id") is not None
+                and str(movie["id"]).isdigit()
+            )
+    except requests.RequestException as err:
+        raise PersonLookupError(
+            f"Could not verify excluded actor {query!r}: {err}"
+        ) from err
+
+    return str(matches[0]["name"]), tuple(sorted(movie_ids))
+
+
+_COLLECTION_SUFFIXES = {
+    "collection", "collections", "film", "films", "movie", "movies",
+    "franchise", "saga", "series", "seri", "serisi", "serileri",
+    "dizi", "dizisi", "dizileri",
+}
+
+
+def _collection_core(value: str) -> str:
+    words = re.findall(r"[a-z0-9]+", norm_text(value))
+    words = [word for word in words if word not in _COLLECTION_SUFFIXES]
+    if words and words[0] == "the":
+        words.pop(0)
+    return " ".join(words)
+
+
+
 @lru_cache(maxsize=128)
 def _resolve_collection_movie_ids(collection_name: str) -> tuple[int, ...]:
     query = collection_name.strip()
+    core = _collection_core(query)
+    if not core:
+        return ()
+    status = web_status()
+    if status != "ok":
+        raise CollectionLookupError(
+            f"TMDB is {status}; cannot safely exclude series {query!r}"
+        )
 
     print(
         "[FILTERS] TMDB /search/collection "
-        + json.dumps({"query": query}, ensure_ascii=False, sort_keys=True),
+        + json.dumps({"query": query, "core": core}, ensure_ascii=False, sort_keys=True),
         flush=True,
     )
     try:
-        results = tmdb_get("/search/collection", query=query).get("results", [])
-        normalized_query = norm_text(query)
-        collection = next(
-            (
-                item for item in results
-                if item.get("id") is not None
-                and normalized_query
-                and (
-                    normalized_query in norm_text(item.get("name", ""))
-                    or norm_text(item.get("name", "")) in normalized_query
+        collection = None
+        queries = list(dict.fromkeys((query, core)))
+        for search_query in queries:
+            results = tmdb_get(
+                "/search/collection", query=search_query
+            ).get("results", [])
+            collection = next(
+                (
+                    item for item in results
+                    if item.get("id") is not None
+                    and _collection_core(str(item.get("name", ""))) == core
+                ),
+                None,
+            )
+            if collection:
+                break
+
+        if not collection:
+            for search_query in queries:
+                results = tmdb_get(
+                    "/search/collection", query=search_query, language="tr-TR"
+                ).get("results", [])
+                collection = next(
+                    (
+                        item for item in results
+                        if item.get("id") is not None
+                        and _collection_core(str(item.get("name", ""))) == core
+                    ),
+                    None,
                 )
-            ),
-            None,
-        )
+                if collection:
+                    break
+
+        if not collection:
+            for search_query in queries:
+                results = tmdb_get(
+                    "/search/movie", query=search_query
+                ).get("results", [])
+                movie = next(
+                    (
+                        item for item in results
+                        if item.get("id") is not None
+                        and _collection_core(str(item.get("title", ""))) == core
+                    ),
+                    None,
+                )
+                if movie:
+                    details = tmdb_get(f"/movie/{int(movie['id'])}")
+                    collection = details.get("belongs_to_collection")
+                    if collection:
+                        break
+        if not collection:
+            for search_query in queries:
+                results = tmdb_get(
+                    "/search/movie", query=search_query, language="tr-TR"
+                ).get("results", [])
+                movie = next(
+                    (
+                        item for item in results
+                        if item.get("id") is not None
+                        and _collection_core(str(item.get("title", ""))) == core
+                    ),
+                    None,
+                )
+                if movie:
+                    details = tmdb_get(f"/movie/{int(movie['id'])}")
+                    collection = details.get("belongs_to_collection")
+                    if collection:
+                        break
         if not collection:
             print(
                 "[FILTERS] no TMDB collection match "
@@ -649,6 +886,7 @@ def is_in_local_catalog(movie: dict) -> bool:
     return False
 
 
+@lru_cache(maxsize=128)
 def _local_collection_movie_ids(collection_name: str) -> tuple[int, ...]:
     """Resolve franchise/series films from the local catalog using collection metadata,
     canonical title/saga patterns, and shared lead-cast + director/keyword clustering."""
@@ -877,7 +1115,7 @@ def embed_docs(texts: list[str]) -> np.ndarray:
 @lru_cache(maxsize=256)
 def embed_query(text: str) -> np.ndarray:
     v = np.asarray(
-        _ollama_client.embed(
+       _ollama_client.embed(
             model=EMBED_MODEL,
             input=f"search_query: {text}",
             keep_alive=KEEP_ALIVE
@@ -885,6 +1123,14 @@ def embed_query(text: str) -> np.ndarray:
         dtype=np.float32,
     )
     return v / (np.linalg.norm(v) + 1e-9)
+
+
+def _selected_countries(f: dict) -> list[str]:
+    countries = list(f.get("countries") or [])
+    if f.get("country"):
+        countries.append(f["country"])
+    return list(dict.fromkeys(countries))
+
 
 def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
     """Extra candidates from TMDB discover, strictly bounded to films present in the local catalog."""
@@ -901,9 +1147,10 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
             for name in f.get("exclude_collections", [])
             for movie_id in _collection_movie_ids(name)
         }
+        selected_countries = _selected_countries(f)
         excluded_people = {norm_text(p) for p in f.get("exclude_people", []) if norm_text(p)}
         p: dict = {"sort_by": "vote_count.desc", "include_adult": "false",
-                   "vote_count.gte": 10 if f.get("country") else 30}
+                   "vote_count.gte": 10 if selected_countries else 30}
         if f.get("arthouse"):
             p.update({
                 "sort_by": "popularity.asc",
@@ -911,8 +1158,8 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
                 "vote_count.gte": ARTHOUSE_MIN_VOTES,
                 "vote_count.lte": ARTHOUSE_MAX_VOTES,
             })
-        if f.get("country"):
-            p["with_origin_country"] = f["country"]
+        if selected_countries:
+            p["with_origin_country"] = "|".join(selected_countries)
         if f.get("min_year"):
             p["primary_release_date.gte"] = f"{f['min_year']}-01-01"
         if f.get("max_year"):
@@ -932,7 +1179,35 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
         if f.get("max_cert") in CERT_ORDER:
             p["certification_country"] = "US"
             p["certification.lte"] = f["max_cert"]
-        if f.get("person"):
+        requested_people = f.get("persons", [])
+        requested_directors = f.get("directors", [])
+        excluded_people |= {norm_text(name) for name in f.get("exclude_persons", [])}
+        if requested_people or requested_directors or excluded_people:
+            for names, parameter in (
+                (requested_people, "with_cast"),
+                (requested_directors, "with_crew"),
+            ):
+                if not names:
+                    continue
+                person_ids = []
+                for person_name in names:
+                    results = tmdb_get("/search/person", query=person_name).get("results", [])
+                    match = next(
+                        (
+                            person for person in results
+                            if norm_text(person.get("name", "")) == norm_text(person_name)
+                        ),
+                        None,
+                    )
+                    if not match:
+                        return [], "ok"
+                    person_ids.append(str(match["id"]))
+                separator = (
+                    "|" if parameter == "with_cast" and not f.get("persons_all", True)
+                    else ","
+                )
+                p[parameter] = separator.join(person_ids)
+        elif f.get("person"):
             found = tmdb_get("/search/person", query=f["person"]).get("results", [])
             if not found:
                 return [], "ok"
@@ -962,7 +1237,27 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
                 date = m.get("release_date") or ""
                 if cid in exclude or len(date) < 4:
                     continue
-                if int(m["id"]) not in local_tmdb_ids:
+                if local_tmdb_ids is not None and int(m["id"]) not in local_tmdb_ids:
+                    continue
+                details = None
+                movie_countries = m.get("origin_country")
+                if not isinstance(movie_countries, list):
+                    movie_countries = []
+                if f.get("exclude_countries") and not movie_countries:
+                    try:
+                        details = tmdb_get(f"/movie/{m['id']}")
+                        movie_countries = [
+                            country.get("iso_3166_1")
+                            for country in details.get("production_countries", [])
+                            if country.get("iso_3166_1")
+                        ]
+                    except Exception as err:
+                        print(
+                            f"[FILTERS] country exclusion verification failed for movie {m['id']}: {err}",
+                            flush=True,
+                        )
+                        continue
+                if set(movie_countries) & set(f.get("exclude_countries", [])):
                     continue
                 if (
                     int(m["id"]) in excluded_collection_ids
@@ -971,11 +1266,52 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
                     continue
                 cast_names = []
                 director_names = []
-                need_credits = (
-                    (f.get("person") and f.get("person_role") in ("cast", "director"))
-                    or bool(excluded_people)
-                )
-                if need_credits:
+                if requested_people or requested_directors:
+                    print(
+                        "[FILTERS] TMDB credit verification "
+                        + json.dumps(
+                            {
+                                "movie_id": m["id"],
+                                "actors": requested_people,
+                                "directors": requested_directors,
+                                "persons_all": f.get("persons_all", True),
+                            },
+                            ensure_ascii=False,
+                            sort_keys=True,
+                        ),
+                        flush=True,
+                    )
+                    credits = tmdb_get(f"/movie/{m['id']}/credits")
+                    cast_names = [
+                        person["name"] for person in credits.get("cast", [])
+                        if person.get("name")
+                    ]
+                    cast_keys = {norm_text(name) for name in cast_names}
+                    matched_actors = [
+                        name for name in requested_people if norm_text(name) in cast_keys
+                    ]
+                    if requested_people and f.get("persons_all", True):
+                        if len(matched_actors) != len(requested_people):
+                            continue
+                    elif requested_people and not matched_actors:
+                        continue
+                    director_names = [
+                        person["name"] for person in credits.get("crew", [])
+                        if person.get("name") and person.get("job") == "Director"
+                    ]
+                    director_keys = {norm_text(name) for name in director_names}
+                    if excluded_people & (cast_keys | director_keys):
+                        continue
+                    if any(norm_text(name) not in director_keys for name in requested_directors):
+                        continue
+                    matched_keys = {norm_text(name) for name in matched_actors}
+                    cast_names = [
+                        next(name for name in cast_names if norm_text(name) == norm_text(actor))
+                        for actor in matched_actors
+                    ] + [
+                        name for name in cast_names if norm_text(name) not in matched_keys
+                    ]
+                elif (f.get("person") and f.get("person_role") in ("cast", "director")) or bool(excluded_people):
                     print(
                         "[FILTERS] TMDB credit verification "
                         + json.dumps(
@@ -1019,7 +1355,8 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
 
                 if f.get("max_runtime"):
                     try:
-                        details = tmdb_get(f"/movie/{m['id']}")
+                        if details is None:
+                            details = tmdb_get(f"/movie/{m['id']}")
                         runtime = details.get("runtime") or 0
                     except Exception:
                         continue
@@ -1037,13 +1374,15 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
                     or float(m.get("vote_average") or 0) < ARTHOUSE_MIN_RATING
                 ):
                     continue
+                movie_countries = movie_countries or selected_countries
                 out.append({
                     "id": cid, "tmdb_id": m["id"], "title": m.get("title", ""), "year": int(date[:4]),
                     "type": "movie", "genres": "|".join(by_id[g] for g in m.get("genre_ids", []) if g in by_id),
                     "rating": m.get("vote_average", 0), "runtime": runtime,
                     "vote_count": vote_count, "popularity": popularity,
                     "director": "|".join(director_names), "cast": "|".join(cast_names),
-                    "countries": f.get("country", ""), "country_names": country_name(f["country"]) if f.get("country") else "",
+                    "countries": "|".join(movie_countries),
+                    "country_names": ", ".join(country_name(code) for code in movie_countries),
                     "overview": ov if len(ov) > 40 else "No English synopsis available.",
                     "_emb": ov if len(ov) > 40 else "", "imdb_id": "", "cert": "", "source": "web",
                     "_matched_themes": [
@@ -1131,6 +1470,18 @@ def people_in_text(text: str) -> list[str]:
         ),
         key=lambda name: (-len(norm_text(name)), norm_text(name)),
     )
+
+
+def local_person_match(query: str) -> str | None:
+    normalized_query = norm_text(query).strip()
+    if not normalized_query:
+        return None
+    names = [name for name, _, _ in _people_list()]
+    exact = next((name for name in names if norm_text(name) == normalized_query), None)
+    if exact:
+        return exact
+    partial = [name for name in names if normalized_query in norm_text(name)]
+    return partial[0] if len(partial) == 1 else None
 
 
 _NON_PERSON_WORDS = {
@@ -1240,7 +1591,7 @@ def people_search(q: str, limit: int = 8) -> list[str]:
 
 
 def search_person(q: str, limit: int = 8) -> list[str]:
-    """Search TMDB person records first, falling back to local credits."""
+    """Search TMDB person records for explicit chat filter validation."""
     query = q.strip()
     if len(norm_text(query)) < 2:
         return []
@@ -1258,11 +1609,6 @@ def search_person(q: str, limit: int = 8) -> list[str]:
         except Exception as err:  # noqa: BLE001
             print(f"[FILTERS] TMDB person search failed: {err}", flush=True)
 
-    if names:
-        return names[:limit]
-    for name in _local_people_search(query, limit):
-        if name not in names:
-            names.append(name)
     return names[:limit]
 
 
@@ -1378,6 +1724,13 @@ def passes(
     if m.get("type") == "tv":  # films only
         return False
     tmdb_id = _finite_number(m.get("tmdb_id"))
+    excluded_person_movie_ids = {
+        int(movie_id)
+        for movie_id in f.get("exclude_person_movie_ids", [])
+        if str(movie_id).isdigit()
+    }
+    if tmdb_id is not None and tmdb_id.is_integer() and int(tmdb_id) in excluded_person_movie_ids:
+        return False
     for collection_name in f.get("exclude_collections", []):
         col_ids = (
             _collection_sets[collection_name]
@@ -1421,7 +1774,7 @@ def passes(
             return False
     excluded_genres = {g.lower() for g in f.get("exclude_genres", [])}
     tags = content_tags(m)
-    if "horror" in excluded_genres and "horror" in tags:
+    if "horror" in excluded_genres and ("horror" in tags or "horror" in genres):
         return False
     if excluded_genres & genres:
         return False
@@ -1430,7 +1783,6 @@ def passes(
 
     txt = norm_text(" ".join(filter(None, (
         str(m.get("keywords") or ""),
-        str(m.get("_k") or ""),
         str(m.get("_o") or ""),
         str(m.get("overview") or ""),
     ))))
@@ -1444,11 +1796,13 @@ def passes(
     ):
         return False
 
-    for theme in f.get("exclude_themes", []):
-        if theme == "gore" and "gore" in tags:
-            return False
-        if theme in THEMES and re.search(THEMES[theme][1], txt):
-            return False
+    excluded_themes = f.get("exclude_themes", [])
+    if excluded_themes and any(
+        (t == "gore" and "gore" in tags)
+        or (t in THEMES and re.search(THEMES[t][1], txt))
+        for t in excluded_themes
+    ):
+        return False
 
     if f.get("persons"):
         wanted_people = {norm_text(person) for person in f["persons"]}
@@ -1487,13 +1841,11 @@ def passes(
     selected_countries = set(_selected_countries(f))
     if selected_countries and not selected_countries.intersection(split(m.get("countries"))):
         return False
-
-    if web:  # country and age rating were already applied by TMDB
-        return True
-
-    if f.get("country") and f["country"] not in split(m.get("countries")):
+    excluded_countries = set(f.get("exclude_countries", []))
+    if excluded_countries.intersection(split(m.get("countries"))):
         return False
-
+    if web:  # age rating was already applied by TMDB
+        return True
     cap = f.get("max_cert")
     if cap in CERT_ORDER:
         raw_cert = m.get("cert")
@@ -1503,7 +1855,6 @@ def passes(
             return False
         if CERT_ORDER.index(cert) > CERT_ORDER.index(cap):
             return False
-
     return True
 
 
@@ -1511,6 +1862,32 @@ def _identity_text(value) -> str:
     if not isinstance(value, str):
         return ""
     return re.sub(r"[^a-z0-9]+", " ", norm_text(value)).strip()
+
+
+def _tmdb_identity(movie: dict) -> tuple[str, str] | None:
+    value = _finite_number(movie.get("tmdb_id"))
+    if value is not None and value > 0 and value.is_integer():
+        media_type = str(movie.get("type") or "movie").casefold()
+        return media_type, str(int(value))
+
+    # Production local/web IDs are generated directly from the TMDB movie ID.
+    match = re.fullmatch(r"movie-(\d+)", str(movie.get("id") or movie.get("title_id") or ""), re.I)
+    return ("movie", match.group(1)) if match else None
+
+
+def _imdb_identity(movie: dict) -> str:
+    value = _identity_text(str(movie.get("imdb_id") or ""))
+    return "" if value in {"", "n a", "none", "unknown"} else value.replace(" ", "")
+
+
+def _metadata_names(value) -> set[str]:
+    if isinstance(value, str):
+        values = split(value)
+    elif isinstance(value, (list, tuple, set)):
+        values = value
+    else:
+        values = []
+    return {name for item in values if (name := _identity_text(str(item)))}
 
 
 def _overview_similarity(left: dict, right: dict) -> float:
@@ -1545,9 +1922,7 @@ def _metadata_same_movie(left: dict, right: dict) -> bool:
     cast_left = _metadata_names(left.get("cast"))
     cast_right = _metadata_names(right.get("cast"))
     shared_cast = len(cast_left & cast_right)
-
-    runtime_left = _finite_number(left.get("runtime"))
-    runtime_right = _finite_number(right.get("runtime"))
+    runtime_left, runtime_right = _finite_number(left.get("runtime")), _finite_number(right.get("runtime"))
     same_runtime = (
         runtime_left is not None and runtime_right is not None
         and runtime_left > 0 and runtime_right > 0
@@ -1555,16 +1930,15 @@ def _metadata_same_movie(left: dict, right: dict) -> bool:
     )
     overview_match = _overview_similarity(left, right) >= 0.92
 
-    shared_director = bool(
-        directors_left and directors_right
-        and directors_left & directors_right
-    )
+    shared_director = bool(directors_left and directors_right and directors_left & directors_right)
     if directors_left and directors_right and not shared_director:
         return False
-
     if shared_director:
+        # A shared title/year/director can still describe separate films. Require
+        # at least two independent corroborating metadata fields before merging.
         return sum((shared_cast >= 1, same_runtime, overview_match)) >= 2
 
+    # Without a shared director, require several independent metadata signals.
     return shared_cast >= 2 and same_runtime and overview_match
 
 
@@ -1572,23 +1946,21 @@ def same_movie(left: dict, right: dict) -> bool:
     """Compare movie identity conservatively, preferring shared external IDs."""
     left_id = str(left.get("id") or left.get("title_id") or "")
     right_id = str(right.get("id") or right.get("title_id") or "")
-
     if left_id and left_id == right_id:
         return True
 
     left_tmdb, right_tmdb = _tmdb_identity(left), _tmdb_identity(right)
     left_imdb, right_imdb = _imdb_identity(left), _imdb_identity(right)
-
     if left_tmdb and right_tmdb and left_tmdb == right_tmdb:
         return True
     if left_imdb and right_imdb and left_imdb == right_imdb:
         return True
 
+    # Conflicting IDs of the same provider are evidence for distinct records.
     if left_tmdb and right_tmdb:
         return False
     if left_imdb and right_imdb:
         return False
-
     return _metadata_same_movie(left, right)
 
 
@@ -1600,50 +1972,34 @@ def search(
     excluded_movies: list[dict] | None = None,
 ) -> list[dict]:
     ix = index()
-
     pre_collections = {
         name: set(_collection_movie_ids(name))
         for name in filters.get("exclude_collections", [])
     }
-
     eligible = [
         i for i, m in enumerate(ix.metas)
-        if m["id"] not in exclude
-        and passes(m, filters, _collection_sets=pre_collections)
+        if m["id"] not in exclude and passes(m, filters, _collection_sets=pre_collections)
     ]
-
     if not eligible:
         return []
-
     sims = ix.matrix[eligible] @ vec
     out = []
     seen = list(excluded_movies or [])
-
     for order_idx in np.argsort(-sims):
         i = eligible[int(order_idx)]
         m = ix.metas[i]
-
         if any(same_movie(m, other) for other in seen):
             continue
-
-        out.append({
-            **m,
-            "overview": ix.overviews[i],
-            "score": float(sims[int(order_idx)]),
-        })
+        out.append({**m, "overview": ix.overviews[i], "score": float(sims[int(order_idx)])})
         seen.append(out[-1])
-
         if len(out) == k:
             break
-
     return out
 
 
 def _wants_web(f: dict, local: list, need: int) -> bool:
     return bool(
-        f.get("country")
-        or f.get("required_themes")
-        or f.get("exclude_collections")
+        _selected_countries(f) or f.get("required_themes") or f.get("exclude_collections")
         or f.get("arthouse")
     ) or len(local) < need
 
@@ -1660,144 +2016,88 @@ def gather(
 ):
     """Local + optional web candidates. Only unlocked SOFT filters are loosened.
     Returns (candidates, dropped_filters, used_web, web_note)."""
-
-    f = dict(filters)
-    dropped = []
-    note = "off" if not use_web else "skipped"
+    f, dropped, note = dict(filters), [], ("off" if not use_web else "skipped")
+    web_used_for_ranking = False
     excluded_movies = excluded_movies or []
-
-    auteur_directors = (
-        _catalog_auteur_directors(index().metas)
-        if f.get("arthouse") else set()
-    )
-
+    auteur_directors = _catalog_auteur_directors(index().metas) if f.get("arthouse") else set()
     for collection_name in f.get("exclude_collections", []):
         _collection_movie_ids(collection_name)
-
     while True:
         print(
             "[FILTERS] local catalog search "
             + json.dumps(f, ensure_ascii=False, sort_keys=True),
             flush=True,
         )
-
         if excluded_movies:
-            local = search(
-                vec, f, exclude, k,
-                excluded_movies=excluded_movies,
-            )
+            local = search(vec, f, exclude, k, excluded_movies=excluded_movies)
         else:
             local = search(vec, f, exclude, k)
-
         if f.get("arthouse"):
-            local = sorted(
-                local,
-                key=lambda movie: _arthouse_rank_key(
-                    movie, auteur_directors
-                ),
-            )
-
+            local = sorted(local, key=lambda movie: _arthouse_rank_key(movie, auteur_directors))
         cands = local
-
         if use_web and _wants_web(f, local, need):
-            pool, note = web_ranked(
-                vec, f, exclude | {c["id"] for c in local}
-            )
-
-            web_candidates = [
-                w for w in pool
-                if is_in_local_catalog(w)
-                and passes(w, f)
-                and not any(
-                    same_movie(w, excluded)
-                    for excluded in excluded_movies
-                )
-            ]
-
-            merged = {
-                c["id"]: c
-                for c in local + web_candidates
+            pool, note = web_ranked(vec, f, exclude | {c["id"] for c in local})
+            ix = index()
+            local_by_id = {
+                movie_id: {**ix.metas[position], "overview": ix.overviews[position]}
+                for movie_id, position in ix.pos.items()
             }
-
-            unique = []
-            seen = []
-
-            for candidate in merged.values():
-                if any(
-                    same_movie(candidate, previous)
-                    for previous in seen
+            web_candidates = []
+            for web_movie in pool:
+                local_movie = local_by_id.get(web_movie.get("id"))
+                if (
+                    local_movie is None
+                    or not passes(local_movie, f)
+                    or any(same_movie(local_movie, excluded) for excluded in excluded_movies)
                 ):
                     continue
-
+                web_candidates.append({
+                    **local_movie,
+                    "score": web_movie.get("score", 0.0),
+                })
+            web_used_for_ranking = web_used_for_ranking or bool(web_candidates)
+            merged = {c["id"]: c for c in local + web_candidates}
+            unique, seen = [], []
+            for candidate in merged.values():
+                if any(same_movie(candidate, previous) for previous in seen):
+                    continue
                 unique.append(candidate)
                 seen.append(candidate)
-
             if f.get("arthouse"):
                 cands = sorted(
-                    unique,
-                    key=lambda movie: _arthouse_rank_key(
-                        movie, auteur_directors
-                    ),
+                    unique, key=lambda movie: _arthouse_rank_key(movie, auteur_directors)
                 )[:k]
             else:
-                cands = sorted(
-                    unique,
-                    key=lambda c: -c["score"],
-                )[:k]
-
+                cands = sorted(unique, key=lambda c: -c["score"])[:k]
         if len(cands) >= need:
             break
-
-        key = next(
-            (x for x in SOFT if x in f and x not in locked),
-            None,
-        )
-
+        key = next((x for x in SOFT if x in f and x not in locked), None)
         if key is None:
             break
-
         f.pop(key)
         dropped.append(key)
-
-    return (
-        cands,
-        dropped,
-        any(c.get("source") == "web" for c in cands),
-        note,
-    )
+    return cands, dropped, web_used_for_ranking, note
 
 
 def watched_vector(entries: list[dict]):
     ix = index()
     vecs, names = [], []
-
     for e in entries:
         names.append(e["title"])
-
         if e["id"] in ix.pos:
             vecs.append(ix.matrix[ix.pos[e["id"]]])
-
         elif e.get("payload") and e["payload"].get("overview"):
             pl = e["payload"]
-            vecs.append(
-                embed_docs([
-                    f"{pl.get('title', '')}. {pl['overview']}"
-                ])[0]
-            )
-
+            vecs.append(embed_docs([f"{pl.get('title', '')}. {pl['overview']}"])[0])
     if not vecs:
         return None, names
-
     v = np.mean(vecs, axis=0)
     return v / (np.linalg.norm(v) + 1e-9), names
 
 
 # ---------- LLM choice ----------
-
 def first_sentences(text: str, n: int = 2) -> str:
-    return " ".join(
-        re.split(r"(?<=[.!?])\s+", text.strip())[:n]
-    )
+    return " ".join(re.split(r"(?<=[.!?])\s+", text.strip())[:n])
 
 
 def _line(c: dict) -> str:
@@ -1812,48 +2112,32 @@ def _line(c: dict) -> str:
         f"{overview}"
     )
 
-
 def mixed(text: str, lang: str, title: str) -> bool:
     """True if the text mixes languages (so we do not show it)."""
     t = re.sub(re.escape(title), " ", text, flags=re.I) if title else text
     words = re.findall(r"[a-zçğıöşüİı']+", t.lower())
-
     if lang == "Turkish":
         return sum(w in EN_STOP for w in words) >= 2
-
-    return bool(TR_CHARS.search(t)) or sum(
-        w in TR_STOP for w in words
-    ) >= 2
+    return bool(TR_CHARS.search(t)) or sum(w in TR_STOP for w in words) >= 2
 
 
 def _canonical_genre(value: str) -> str:
     normalized = norm_text(value)
-
     for canonical, aliases in GENRE_ALIASES.items():
         if normalized == norm_text(canonical) or any(
-            normalized == norm_text(alias)
-            for alias in aliases
+            normalized == norm_text(alias) for alias in aliases
         ):
             return canonical
-
     return value.strip()
 
 
 def _requested_genres(*texts: str) -> set[str]:
-    normalized_texts = [
-        norm_text(part) for part in texts if part
-    ]
+    normalized_texts = [norm_text(part) for part in texts if part]
     found = set()
-
     for canonical, aliases in GENRE_ALIASES.items():
         for term in (canonical, *aliases):
             normalized = norm_text(term)
-            pattern = (
-                r"(?<!\w)"
-                + re.escape(normalized).replace(r"\ ", r"\s+")
-                + r"(?!\w)"
-            )
-
+            pattern = r"(?<!\w)" + re.escape(normalized).replace(r"\ ", r"\s+") + r"(?!\w)"
             for part in normalized_texts:
                 for match in re.finditer(pattern, part):
                     if canonical == "Family" and not (
@@ -1865,102 +2149,58 @@ def _requested_genres(*texts: str) -> set[str]:
                         )
                     ):
                         continue
-
-                    before = part[
-                        max(0, match.start() - 48):match.start()
-                    ]
-                    after = part[
-                        match.end():match.end() + 40
-                    ]
-
+                    before = part[max(0, match.start() - 48):match.start()]
+                    after = part[match.end():match.end() + 40]
                     if re.search(
-                        r"(?:\bno\b|\bnot\b|\bwithout\b|\bexclude\w*\b|"
-                        r"\bavoid\w*\b|\bdon'?t\s+(?:want|like)\b|"
-                        r"\bdo\s+not\s+(?:want|like)\b|"
-                        r"\bnot\s+interested\s+in\b)"
-                        r"(?:\s+(?:a|an|any|genre|film|movie))*\s*$",
+                        r"(?:\bno\b|\bnot\b|\bwithout\b|\bexclude\w*\b|\bavoid\w*\b|"
+                        r"\bdon'?t\s+(?:want|like)\b|\bdo\s+not\s+(?:want|like)\b|"
+                        r"\bnot\s+interested\s+in\b)(?:\s+(?:a|an|any|genre|film|movie))*\s*$",
                         before,
                     ):
                         continue
-
                     if re.match(
-                        r"\s*(?:(?:film(?:i)?|movie)\s+)?"
-                        r"(?:olmasin|istemiyorum|istemem|istemiyoruz|degil|yok|"
+                        r"\s*(?:(?:film(?:i)?|movie)\s+)?(?:olmasin|istemiyorum|istemem|istemiyoruz|degil|yok|"
                         r"is\s+not|isn'?t|does\s+not\s+fit)\b",
                         after,
                     ):
                         continue
-
                     found.add(canonical)
                     break
-
                 if canonical in found:
                     break
-
             if canonical in found:
                 break
-
     return found
 
 
 def _genre_label(value: str, lang: str) -> str:
     canonical = _canonical_genre(value)
-
     if lang == "Turkish":
         return GENRE_TURKISH.get(canonical, value.strip())
-
     return canonical
 
 
-def template_why(
-    p: dict,
-    lang: str,
-    taste: str = "",
-    said: str = "",
-) -> str:
+def template_why(p: dict, lang: str, taste: str = "", said: str = "") -> str:
     all_genres = [
         genre for genre in split(p.get("genres"))
         if norm_text(genre.strip()) not in {"?", "unknown", "n a"}
     ]
-
-    actual_genres = {
-        _canonical_genre(genre) for genre in all_genres
-    }
+    actual_genres = {_canonical_genre(genre) for genre in all_genres}
     requested_genres = _requested_genres(taste, said)
-
-    mismatch = bool(
-        actual_genres
-        and requested_genres
-        and not actual_genres & requested_genres
-    )
-
+    mismatch = bool(actual_genres and requested_genres and not actual_genres & requested_genres)
     requested_text = " / ".join(
-        _genre_label(genre, lang)
-        for genre in sorted(requested_genres)[:2]
+        _genre_label(genre, lang) for genre in sorted(requested_genres)[:2]
     )
-
     matching_genres = [
-        genre for genre in all_genres
-        if _canonical_genre(genre) in requested_genres
+        genre for genre in all_genres if _canonical_genre(genre) in requested_genres
     ]
-
-    displayed_genres = (
-        matching_genres
-        + [
-            genre for genre in all_genres
-            if genre not in matching_genres
-        ]
-    )[:2]
-
-    genres = [
-        _genre_label(genre, lang)
-        for genre in displayed_genres
-    ]
+    displayed_genres = (matching_genres + [
+        genre for genre in all_genres if genre not in matching_genres
+    ])[:2]
+    genres = [_genre_label(genre, lang) for genre in displayed_genres]
     genre_text = " / ".join(genres)
-
     year = _year_number(p.get("year"))
     year_text = str(year) if year is not None else ""
-
     director = [
         name for name in split(p.get("director"))
         if norm_text(name.strip()) not in {"?", "unknown", "n a"}
@@ -1975,13 +2215,10 @@ def template_why(
             base = f"{year_text} yapımı bir film"
         else:
             base = "Mevcut eşleşmeler arasından seçilen bir film"
-
         if director:
             base += f"; yönetmeni {director[0]}"
-
         if mismatch:
             base += f"; {requested_text} isteğinle eşleşmiyor"
-
         return base + "."
 
     if genre_text:
@@ -1990,22 +2227,17 @@ def template_why(
         base = "A film"
     else:
         base = "A film from the available matches"
-
     if year_text:
         base += f" from {year_text}"
-
     if director:
         base += f", directed by {director[0]}"
-
     if mismatch:
         base += f"; it does not match your {requested_text.lower()} request"
-
     return base + "."
 
 
 def intro_for_picks(picks: list[dict], lang: str) -> str:
     entries = []
-
     for pick in picks:
         title = str(pick.get("title") or "").strip()
         if not title:
@@ -2013,7 +2245,6 @@ def intro_for_picks(picks: list[dict], lang: str) -> str:
 
         details = [title]
         year = _year_number(pick.get("year"))
-
         if year is not None:
             details[0] += f" ({year})"
 
@@ -2022,7 +2253,6 @@ def intro_for_picks(picks: list[dict], lang: str) -> str:
             for genre in split(pick.get("genres"))
             if norm_text(genre.strip()) not in {"?", "unknown", "n a"}
         ][:2]
-
         director = [
             name for name in split(pick.get("director"))
             if norm_text(name.strip()) not in {"?", "unknown", "n a"}
@@ -2030,57 +2260,33 @@ def intro_for_picks(picks: list[dict], lang: str) -> str:
 
         if genres:
             details.append(" / ".join(genres))
-
         if director:
             if lang == "Turkish":
                 details.append(f"yönetmen: {director[0]}")
             else:
                 details.append(f"directed by {director[0]}")
-
         entries.append(" — ".join(details))
 
     if not entries:
         return INTRO.get(lang, INTRO["English"])
-
     if lang == "Turkish":
         return "Bu akşam için seçtiklerim: " + " | ".join(entries) + "."
-
     return "Tonight's picks: " + " | ".join(entries) + "."
 
 
-def choose(
-    taste: str,
-    said: str,
-    cands: list[dict],
-    model: str,
-    lang: str,
-    count: int = 3,
-):
+def choose(taste: str, said: str, cands: list[dict], model: str, lang: str, count: int = 3):
     by_id = {c["id"]: c for c in cands}
     count = min(count, len(by_id))
 
     if count <= 0:
         return "", []
-
-    prompt = (
-        CHOOSE_PROMPT.replace("<<SAID>>", said or taste)
-        .replace("<<TASTE>>", taste)
-        .replace(
-            "<<CANDIDATES>>",
-            "\n".join(_line(c) for c in cands),
-        )
-        .replace("<<COUNT>>", str(count))
-        .replace("<<LANG>>", lang)
-    )
-
+    prompt = (CHOOSE_PROMPT.replace("<<SAID>>", said or taste).replace("<<TASTE>>", taste)
+              .replace("<<CANDIDATES>>", "\n".join(_line(c) for c in cands))
+              .replace("<<COUNT>>", str(count)).replace("<<LANG>>", lang))
     picks = []
-
     try:
         out = _ollama_client.chat(
-            model=model,
-            messages=[{"role": "user", "content": prompt}],
-            format="json",
-            keep_alive=KEEP_ALIVE,
+            model=model, messages=[{"role": "user", "content": prompt}], format="json", keep_alive=KEEP_ALIVE,
             options={
                 "temperature": 0.2,
                 "num_ctx": 4096,
@@ -2094,114 +2300,67 @@ def choose(
             raise ValueError("Invalid AI response format")
 
         raw_picks = data.get("picks", [])
-
         if not isinstance(raw_picks, list):
             raw_picks = []
 
         for p in raw_picks:
             if len(picks) >= count:
                 break
-
             if not isinstance(p, dict):
                 continue
-
             pid = p.get("id")
-
             if not isinstance(pid, str) or pid not in by_id:
                 continue
-
-            if any(
-                same_movie(by_id[pid], chosen)
-                for chosen in picks
-            ):
+            if any(same_movie(by_id[pid], chosen) for chosen in picks):
                 continue
-
-            picks.append({
-                **by_id[pid],
-                "why": "",
-            })
-
+            picks.append({**by_id[pid], "why": ""})
     except Exception as err:  # noqa: BLE001
         print(f"[choose] LLM step failed: {err}")
-
-    for c in cands:
+    for c in cands:  # top up from the ranking
         if len(picks) >= count:
             break
-
-        if not any(
-            same_movie(c, chosen) for chosen in picks
-        ):
+        if not any(same_movie(c, chosen) for chosen in picks):
             picks.append({**c, "why": ""})
-
     for p in picks:
+        # Keep explanations deterministic and grounded in candidate metadata.
         p["why"] = template_why(p, lang, taste, said)
-        p["synopsis"] = first_sentences(
-            p.get("overview") or ""
-        )
-
+        p["synopsis"] = first_sentences(p.get("overview") or "")  # original text: accurate by construction
     selected = picks[:count]
-
     return intro_for_picks(selected, lang), selected
 
 
 # ---------- cards, ratings ----------
-
 def poster_url(p: dict) -> str | None:
     tid = p.get("tmdb_id") or 0
-
     if not tid:
         return None
-
-    return (
-        f"/posters/{p['id']}.jpg"
-        if (POSTER_DIR / f"{p['id']}.jpg").exists()
-        else f"/api/poster/{p['id']}"
-    )
+    return f"/posters/{p['id']}.jpg" if (POSTER_DIR / f"{p['id']}.jpg").exists() else f"/api/poster/{p['id']}"
 
 
 def _imdb_cache() -> dict:
     global _imdb
-
     if _imdb is None:
         _imdb = _read_json(IMDB_CACHE_PATH)
-
     return _imdb
 
 
 def imdb_rating(imdb_id: str) -> float | None:
     cache = _imdb_cache()
-
     if imdb_id in cache:
         return cache[imdb_id] or None
-
     if not (OMDB_API_KEY and imdb_id):
         return None
-
     try:
-        r = requests.get(
-            "https://www.omdbapi.com/",
-            params={"apikey": OMDB_API_KEY, "i": imdb_id},
-            timeout=8,
-        )
+        r = requests.get("https://www.omdbapi.com/", params={"apikey": OMDB_API_KEY, "i": imdb_id}, timeout=8)
         val = r.json().get("imdbRating", "N/A")
-        rating = (
-            float(val)
-            if val not in ("N/A", "", None)
-            else 0.0
-        )
+        rating = float(val) if val not in ("N/A", "", None) else 0.0
     except Exception:  # noqa: BLE001
         return None
-
     cache[imdb_id] = rating
-
     try:
-        IMDB_CACHE_PATH.write_text(
-            json.dumps(cache),
-            encoding="utf-8",
-        )
+        IMDB_CACHE_PATH.write_text(json.dumps(cache), encoding="utf-8")
     except OSError:
         pass
-
     return rating or None
 
 
@@ -2210,101 +2369,62 @@ def card(
     i: int,
     required_actor: str | None = None,
     lang: str = "English",
+    required_actors: list[str] | None = None,
 ) -> dict:
     imdb_id = p.get("imdb_id", "")
     cast = split(p.get("cast"))
-
-    if required_actor:
-        normalized_actor = norm_text(required_actor)
-
-        matched_actor = next(
-            (
-                person for person in cast
-                if norm_text(person) == normalized_actor
-            ),
-            None,
-        )
-
-        if not matched_actor:
-            raise ValueError(
-                f"Selected movie does not include required actor: {required_actor}"
+    actors = list(required_actors or [])
+    if required_actor and required_actor not in actors:
+        actors.append(required_actor)
+    if actors:
+        matched_actors = []
+        for actor in actors:
+            matched_actor = next(
+                (person for person in cast if norm_text(person) == norm_text(actor)),
+                None,
             )
-
-        cast = [matched_actor] + [
-            person for person in cast
-            if norm_text(person) != normalized_actor
+            if not matched_actor:
+                raise ValueError(f"Selected movie does not include required actor: {actor}")
+            matched_actors.append(matched_actor)
+        matched_keys = {norm_text(person) for person in matched_actors}
+        cast = matched_actors + [
+            person for person in cast if norm_text(person) not in matched_keys
         ]
-
     countries = split(p.get("countries"))
-
     if countries:
         countries = [
-            COUNTRY_TR.get(code, code)
-            if lang == "Turkish"
-            else country_name(code)
+            COUNTRY_TR.get(code, code) if lang == "Turkish" else country_name(code)
             for code in countries
         ]
     else:
         countries = split(p.get("country_names"))
-
     return {
-        "id": p["id"],
-        "tmdb_id": p.get("tmdb_id", 0),
-        "title": p["title"],
-        "year": p["year"],
-        "rating": p.get("rating", 0),
-        "runtime": p.get("runtime", 0),
-        "genres": [
-            _genre_label(genre, lang)
-            for genre in split(p.get("genres"))
-        ],
+        "id": p["id"], "tmdb_id": p.get("tmdb_id", 0), "title": p["title"], "year": p["year"],
+        "rating": p.get("rating", 0), "runtime": p.get("runtime", 0),
+        "genres": [_genre_label(genre, lang) for genre in split(p.get("genres"))],
         "countries": countries,
         "cert": p.get("cert", ""),
-        "director": ", ".join(split(p.get("director"))),
-        "cast": cast[:4],
-        "imdb_id": imdb_id,
-        "imdb_rating": (
-            _imdb_cache().get(imdb_id) or None
-            if imdb_id else None
-        ),
-        "why": p.get("why", ""),
-        "synopsis": p.get("synopsis", ""),
-        "overview": p.get("overview", ""),
-        "poster_slot": i % 3 + 1,
-        "poster": poster_url(p),
-        "source": p.get("source", "local"),
+        "director": ", ".join(split(p.get("director"))), "cast": cast[:4],
+        "imdb_id": imdb_id, "imdb_rating": (_imdb_cache().get(imdb_id) or None) if imdb_id else None,
+        "why": p.get("why", ""), "synopsis": p.get("synopsis", ""), "overview": p.get("overview", ""),
+        "poster_slot": i % 3 + 1, "poster": poster_url(p), "source": p.get("source", "local"),
     }
 
 
 def cards_from_entries(entries: list[dict]) -> list[dict]:
     ix = index()
     out = []
-
     for n, e in enumerate(entries):
         if e["id"] in ix.pos:
             k = ix.pos[e["id"]]
-
-            out.append(
-                card(
-                    {
-                        **ix.metas[k],
-                        "overview": ix.overviews[k],
-                        "synopsis": first_sentences(
-                            ix.overviews[k]
-                        ),
-                    },
-                    n,
-                )
-            )
-
+            out.append(card({**ix.metas[k], "overview": ix.overviews[k],
+                             "synopsis": first_sentences(ix.overviews[k])}, n))
         elif e.get("payload"):
             out.append(e["payload"])
-
     return out
 
 
 # ---------- web summary ----------
-
 def buzz(
     title: str,
     year: int,
@@ -2315,70 +2435,31 @@ def buzz(
 ) -> dict:
     film_id = str(tmdb_id or f"{title}:{year}")
     result_key = f"{film_id}:tr-TR:buzz"
-
     if lang == "Turkish":
         cached = _translation_cache().get(result_key)
         if isinstance(cached, dict):
             return cached
-
     if DDGS is None:
-        raise RuntimeError(
-            "the 'ddgs' package is not installed (pip install ddgs)"
-        )
-
-    hits = list(
-        DDGS().text(
-            f"{title} {year} film reviews",
-            max_results=6,
-        ) or []
-    )
-
+        raise RuntimeError("the 'ddgs' package is not installed (pip install ddgs)")
+    hits = list(DDGS().text(f"{title} {year} film reviews", max_results=6) or [])
     if not hits:
         return {"summary": "", "sources": []}
-
-    snippets = "\n".join(
-        f"- {h.get('title', '')}: {h.get('body', '')}"
-        for h in hits
-    )
-
-    prompt = (
-        f"Summarize in 2-3 plain English sentences what critics and viewers say "
-        f"about the film '{title}' ({year}), using ONLY these web snippets. "
-        f"If they do not say, say you could not find opinions. No spoilers.\n\n"
-        f"{snippets}"
-    )
-
-    out = _ollama_client.chat(
-        model=model,
-        messages=[{"role": "user", "content": prompt}],
-        options={
-            "temperature": 0.2,
-            "num_predict": 250,
-        },
-        keep_alive=KEEP_ALIVE,
-    )
-
+    snippets = "\n".join(f"- {h.get('title', '')}: {h.get('body', '')}" for h in hits)
+    prompt = (f"Summarize in 2-3 plain English sentences what critics and viewers say about the film "
+              f"'{title}' ({year}), using ONLY these web snippets. If they do not say, say you could not "
+              f"find opinions. No spoilers.\n\n{snippets}")
+    out = _ollama_client.chat(model=model, messages=[{"role": "user", "content": prompt}],
+                      options={"temperature": 0.2, "num_predict": 250}, keep_alive=KEEP_ALIVE)
     summary = out["message"]["content"].strip()
-
     sources = [
-        {
-            "title": h.get("title", ""),
-            "href": h.get("href", ""),
-        }
+        {"title": h.get("title", ""), "href": h.get("href", "")}
         for h in hits[:3]
     ]
-
     if lang == "Turkish":
         preserve_names = [title, *(people or [])]
-
         summary = _cached_turkish_translation(
-            film_id,
-            "buzz-summary",
-            summary,
-            model,
-            preserve_names,
+            film_id, "buzz-summary", summary, model, preserve_names
         )
-
         sources = [
             {
                 **source,
@@ -2392,13 +2473,10 @@ def buzz(
             }
             for i, source in enumerate(sources)
         ]
-
     result = {
         "summary": summary,
         "sources": sources,
     }
-
     if lang == "Turkish":
         _store_translation(result_key, result)
-
     return result

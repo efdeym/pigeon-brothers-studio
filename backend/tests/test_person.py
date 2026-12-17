@@ -233,6 +233,8 @@ class TestPersonPreference(unittest.TestCase):
             chat.rec,
             "search_person",
             side_effect=[[], ["Yılmaz Erdoğan"], ["Cem Yılmaz"]],
+        ), patch.object(
+            chat.rec, "local_person_match", return_value=None
         ):
             prompt = chat.run(
                 "start",
