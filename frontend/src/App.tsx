@@ -82,6 +82,7 @@ function describeFilters(f: Filters, tr: boolean): string {
   if (f.min_rating) parts.push(`${tr ? "TMDB puanı" : "TMDB rating"} ≥ ${f.min_rating}`);
   if (f.genres?.length) parts.push(f.genres.join("/"));
   if (f.exclude_genres?.length) parts.push(`${tr ? "hariç" : "not"} ${f.exclude_genres.join("/")}`);
+  if (f.exclude_people?.length) parts.push(`${tr ? "hariç oyuncu" : "without"}: ${f.exclude_people.join(", ")}`);
   if (f.exclude_collections?.length) parts.push(`${tr ? "hariç seri" : "excluded series"}: ${f.exclude_collections.join("/")}`);
   if (f.arthouse) parts.push(tr ? "niş sanat sineması" : "arthouse");
   return parts.join(", ");
@@ -296,10 +297,41 @@ const setYears = (a?: number, b?: number) => {
         relaxed?: boolean;
         dropped?: string[];
         unrecognized_exclusions?: string[];
+        unresolved_collections?: string[];
+        unresolved_people?: string[];
+        suggestions?: Record<string, string>;
         required_themes?: string[];
         relaxable?: string[];
       })
       : null;
+    if (d?.code === "UNRESOLVED_EXCLUSION") {
+      const cols = d.unresolved_collections ?? [];
+      const ppl = d.unresolved_people ?? [];
+      const suggestions = d.suggestions ?? {};
+      const lines: string[] = [];
+      if (cols.length) {
+        lines.push(tr(
+          `I couldn't reliably match the excluded series (${cols.join(", ")}) in the local film dataset. Please clarify the exact series name so I don't recommend conflicting films.`,
+          `Hariç tutmak istediğin seriyi (${cols.join(", ")}) yerel film veri setinde güvenilir şekilde eşleştiremedim. Çelişkili film önermemek için seri adını netleştirebilir misin?`,
+        ));
+      }
+      if (ppl.length) {
+        const hint = ppl
+          .map((p) => (suggestions[p] ? `${p} (${tr("did you mean", "bunu mu demek istedin")}: ${suggestions[p]}?)` : p))
+          .join(", ");
+        lines.push(tr(
+          `I couldn't verify the excluded person (${hint}) cleanly. Please confirm the exact actor/director name.`,
+          `Hariç tutmak istediğin kişiyi (${hint}) netleştiremedim. Oyuncu/yönetmen adını doğrulayabilir misin?`,
+        ));
+      }
+      return {
+        text: lines.join("\n") || tr(
+          "An exclusion filter couldn't be verified in the dataset. Please clarify it.",
+          "Hariç tutma filtresi yerel veri setinde doğrulanamadı. Lütfen netleştir.",
+        ),
+        chips: [{ id: "ui:new", label: tr("New chat", "Yeni sohbet") }],
+      };
+    }
     const unrecognizedExclusions = d?.unrecognized_exclusions ?? [];
     const exclusionWarning = unrecognizedExclusions.map((phrase) =>
       tr(
@@ -946,17 +978,17 @@ onDelete={(id) => void handleDeleteChat(id)}
 />
           </div>
 
-          <section className="relative self-start overflow-hidden rounded-md border-[6px] border-double border-gold bg-gradient-to-b from-[#1b1214] to-cinema shadow-[0_0_60px_rgba(212,175,55,0.2)]">
-            <div className="flex items-center gap-3 border-b border-gold/30 bg-black/40 px-4 py-2">
+          <section className="relative flex flex-col self-start overflow-hidden rounded-md border-[6px] border-double border-gold bg-gradient-to-b from-[#1b1214] to-cinema shadow-[0_0_60px_rgba(212,175,55,0.2)] lg:sticky lg:top-16 lg:h-[calc(100vh-5rem)]">
+            <div className="flex shrink-0 items-center gap-3 border-b border-gold/30 bg-black/40 px-4 py-2">
               <SafeImage srcs={[ASSETS.images.projectionist]} alt="The Chief Projectionist" hint="512x512" className="h-12 w-12 rounded-full border-2 border-gold object-cover" />
               <span className="flex-1 font-display text-sm tracking-[0.25em] text-gold">THE CHIEF PROJECTIONIST</span>
               <button onClick={() => setAiOpen(true)} className="rounded-sm border border-gold/50 px-2 py-1 font-mono text-xs text-gold hover:bg-gold/10">
                 {health?.model ? `🟢 AI: ${model || health.model}` : "🔴 AI offline"}
               </button>
             </div>
-            {backendNote && <div className="bg-amber px-4 py-1.5 text-center font-mono text-xs text-black">⚠ {backendNote}</div>}
+            {backendNote && <div className="shrink-0 bg-amber px-4 py-1.5 text-center font-mono text-xs text-black">⚠ {backendNote}</div>}
 
-            <div ref={boxRef} className="relative h-[62vh] space-y-4 overflow-y-auto px-4 py-4">
+            <div ref={boxRef} className="relative h-[62vh] space-y-4 overflow-y-auto px-4 py-4 lg:h-auto lg:min-h-0 lg:flex-1">
               {items.map((it, idx) => (
                 <div key={it.id} ref={idx === lastIdx ? lastRef : undefined}>
                   {it.kind === "bot" && (
@@ -1049,14 +1081,14 @@ onDelete={(id) => void handleDeleteChat(id)}
             </div>
 
             {stage === "interview" && turns > 0 && !busy && (
-              <div className="border-t border-gold/20 bg-black/30 px-4 py-2 text-center">
+              <div className="shrink-0 border-t border-gold/20 bg-black/30 px-4 py-2 text-center">
                 <button onClick={() => void chatCall("pick")} className="rounded-full border border-amber px-4 py-1 font-mono text-sm text-amber transition hover:bg-amber hover:text-black">
                   🎬 Just pick for me
                 </button>
               </div>
             )}
 
-            <div className="flex gap-2 border-t border-gold/30 bg-black/50 p-3">
+            <div className="flex shrink-0 gap-2 border-t border-gold/30 bg-black/50 p-3">
               <input
                 value={input}
                 onChange={(e) => setInput(e.target.value)}

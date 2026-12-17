@@ -37,6 +37,7 @@ class Filters(BaseModel):
     exclude_genres: list[str] = []
     exclude_themes: list[str] = []
     exclude_collections: list[str] = []
+    exclude_people: list[str] = []
     required_themes: list[str] = []
     genres_all: bool = False       # True: seçilen türlerin HEPSİ gerekli
     arthouse: bool = False
@@ -268,6 +269,9 @@ def recommend(body: RecommendIn):
     excluded_movies_fn = getattr(db, "excluded_movies", None)
     excluded_movies = excluded_movies_fn() if callable(excluded_movies_fn) else []
     unrecognized_exclusions = []
+    unresolved_collections = []
+    unresolved_people = []
+    exclusion_suggestions: dict[str, str] = {}
     try:
         t = time.perf_counter()
 
@@ -276,11 +280,29 @@ def recommend(body: RecommendIn):
             if rec._collection_movie_ids(collection_name):
                 resolved_collections.append(collection_name)
             else:
-                unrecognized_exclusions.append(collection_name)
+                unresolved_collections.append(collection_name)
         if "exclude_collections" in filters:
             filters["exclude_collections"] = resolved_collections
-            if not resolved_collections:
-                filters.pop("exclude_collections")
+
+        resolved_people = []
+        for person_name in filters.get("exclude_people", []):
+            res = rec.resolve_excluded_person(person_name)
+            if res["status"] in ("local", "absent_local"):
+                resolved_people.append(res.get("canonical") or person_name)
+            else:
+                unresolved_people.append(person_name)
+                if res.get("suggestion"):
+                    exclusion_suggestions[person_name] = res["suggestion"]
+        if "exclude_people" in filters:
+            filters["exclude_people"] = resolved_people
+
+        if unresolved_collections or unresolved_people:
+            raise HTTPException(422, {
+                "code": "UNRESOLVED_EXCLUSION",
+                "unresolved_collections": unresolved_collections,
+                "unresolved_people": unresolved_people,
+                "suggestions": exclusion_suggestions,
+            })
 
         gather_args = (
             vec, filters, locked_keys, exclude, body.count,
@@ -307,6 +329,8 @@ def recommend(body: RecommendIn):
         print(f"[PERF] Web used: {used_web}", flush=True)
         print(f"[PERF] Web status: {web_note}", flush=True)
 
+    except HTTPException:
+        raise
     except rec.CollectionLookupError as err:
         print(f"[FILTERS] series exclusion lookup failed: {err}", flush=True)
         raise HTTPException(
@@ -375,7 +399,12 @@ def recommend(body: RecommendIn):
     effective_filters = dict(filters)
     for key in dropped:
         effective_filters.pop(key, None)
-    picks = [pick for pick in picks if rec.passes(pick, effective_filters)]
+    has_local_index = rec._local_tmdb_ids() is not None
+    picks = [
+        pick for pick in picks
+        if rec.passes(pick, effective_filters)
+        and (not has_local_index or rec.is_in_local_catalog(pick))
+    ]
     if not picks:
         raise HTTPException(404, {
             "code": "NO_MATCH",

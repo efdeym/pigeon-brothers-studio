@@ -34,7 +34,7 @@ export default function FilterPanel(p: Props) {
   const active = Object.keys(f).length;
   const countries = facets?.countries ?? FALLBACK_COUNTRIES;
   return (
-    <aside className="space-y-4 rounded-sm border-2 border-gold/60 bg-black/50 p-4 text-base text-cream/90 lg:sticky lg:top-16 lg:max-h-[calc(100vh-5rem)] lg:self-start lg:overflow-y-auto">
+    <aside className="space-y-4 rounded-sm border-2 border-gold/60 bg-black/50 p-4 text-base text-cream/90 lg:sticky lg:top-16 lg:h-[calc(100vh-5rem)] lg:self-start lg:overflow-y-auto">
       <h2 className="font-display text-xl text-gold">
         🎚️ Filters {active > 0 && <span className="ml-1 rounded-full bg-amber px-2 text-sm text-black">{active}</span>}
       </h2>

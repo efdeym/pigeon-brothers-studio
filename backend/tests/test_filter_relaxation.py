@@ -353,7 +353,7 @@ class FilterRelaxationTests(unittest.TestCase):
         self.assertIn('"person_role": "cast"', output.getvalue())
         self.assertIn('"exclude_collections": ["Harry Potter"]', output.getvalue())
 
-    def test_unknown_exclusion_does_not_stop_recommendation(self):
+    def test_unknown_exclusion_raises_unresolved_exclusion_422(self):
         body = main.RecommendIn(
             mode="mood",
             text="comedy",
@@ -363,14 +363,17 @@ class FilterRelaxationTests(unittest.TestCase):
                 exclude_collections=["unfamiliar phrase"],
             ),
         )
-        with patch.object(rec, "_collection_movie_ids", return_value=()):
-            result, gather = self.recommend_with_mocked_pipeline(
-                body, ([candidate("movie-comedy", genres="Comedy")], [], False, "off")
-            )
+        with patch.object(rec, "pick_model", return_value="mock-model"), patch.object(
+            rec, "to_english", return_value="comedy"
+        ), patch.object(rec, "embed_query", return_value=[0.0]), patch.object(
+            rec, "_collection_movie_ids", return_value=()
+        ):
+            with self.assertRaises(main.HTTPException) as raised:
+                main.recommend(body)
 
-        self.assertEqual(["unfamiliar phrase"], result["unrecognized_exclusions"])
-        self.assertEqual(["Comedy"], gather.call_args.args[1]["genres"])
-        self.assertNotIn("exclude_collections", gather.call_args.args[1])
+        self.assertEqual(422, raised.exception.status_code)
+        self.assertEqual("UNRESOLVED_EXCLUSION", raised.exception.detail["code"])
+        self.assertEqual(["unfamiliar phrase"], raised.exception.detail["unresolved_collections"])
 
     def test_series_lookup_error_is_logged_but_not_exposed(self):
         body = main.RecommendIn(

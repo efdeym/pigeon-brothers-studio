@@ -85,6 +85,27 @@ def load_credits(filename: str) -> pd.DataFrame:
     return out.drop_duplicates("tmdb_id")
 
 
+def _extract_collection(raw: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+    """Read optional collection_id/collection_name or belongs_to_collection JSON."""
+    cids = pd.Series(0, index=raw.index, dtype=int)
+    cnames = pd.Series("", index=raw.index, dtype=object)
+    if "belongs_to_collection" in raw.columns:
+        for idx, val in raw["belongs_to_collection"].items():
+            if isinstance(val, str) and val.strip().startswith("{"):
+                try:
+                    obj = json.loads(val)
+                    if isinstance(obj, dict):
+                        cids.at[idx] = int(obj.get("id") or 0)
+                        cnames.at[idx] = str(obj.get("name") or "").strip()
+                except (ValueError, TypeError):
+                    pass
+    if "collection_id" in raw.columns:
+        cids = pd.to_numeric(raw["collection_id"], errors="coerce").fillna(cids).astype(int)
+    if "collection_name" in raw.columns:
+        cnames = raw["collection_name"].fillna(cnames).astype(str).str.strip()
+    return cids, cnames
+
+
 def load_source(src: dict) -> pd.DataFrame:
     raw = pd.read_csv(DATA_DIR / src["file"])
     if src.get("query"):
@@ -102,6 +123,7 @@ def load_source(src: dict) -> pd.DataFrame:
     out["countries"] = out["countries"].map(lambda v: to_names(v, "iso_3166_1", 6))
     out["country_names"] = out["country_names"].map(lambda v: to_names(v, "name", 6))
     out["language"] = out["language"].fillna("").astype(str)
+    out["collection_id"], out["collection_name"] = _extract_collection(raw)
     if src.get("credits"):
         out = out.merge(load_credits(src["credits"]), on="tmdb_id", how="left")
     for col in ("director", "cast"):
@@ -170,6 +192,8 @@ def main() -> None:
                     "language": r.language,
                     "countries": r.countries,
                     "country_names": r.country_names,
+                    "collection_id": int(getattr(r, "collection_id", 0) or 0),
+                    "collection_name": str(getattr(r, "collection_name", "") or ""),
                 }
                 for r in chunk
             ],
