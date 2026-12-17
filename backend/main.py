@@ -6,7 +6,6 @@ import logging
 import random
 import time
 
-import numpy as np
 import ollama
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware

@@ -129,7 +129,9 @@ NEG = {"olmasin", "olmayan", "olmadan", "olmaz", "degil", "istemiyorum", "isteme
        "dont", "don't", "doesnt", "doesn't", "isnt", "isn't"}
 VIOLENCE_AVERSION = re.compile(
     r"\b(?:not\s+(?:(?:too|very|overly|that)\s+)?(?:violent|violence|gore|gory|graphic|bloody)|"
-    r"not\s+too\s+much\s+violence|less\s+(?:violent|violence|gory|graphic|bloody))\b"
+    r"not\s+too\s+much\s+violence|less\s+(?:violent|violence|gory|graphic|bloody)|"
+    r"siddet(?:li)?(?:\s+(?:istemiyorum|olmasin|haric|disinda))|"
+    r"(?:ser\w+\s+)?kanli\s+(?:sahne(?:ler)?\w*|film(?:ler)?\w*))\b"
 )
 GENRE_WORDS = {
     "comedy": "Comedy", "komedi": "Comedy", "drama": "Drama", "dram": "Drama", "thriller": "Thriller",
@@ -638,6 +640,12 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
     for phrase in _negative_phrases(n, []):
         exc.update(_genres_for_negative_phrase(phrase, genre_names))
 
+    if re.search(r"\b(?:rom[\s-]?com|romantik\s+komedi|romantic\s+comedy)\b", n):
+        if "Comedy" in genre_names:
+            inc.add("Comedy")
+        if "Romance" in genre_names:
+            inc.add("Romance")
+
     inc -= exc
     if inc:
         f["genres"] = sorted(inc)
@@ -670,6 +678,9 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
         f["required_themes"] = sorted(inc_themes)
     if exc_themes:
         f["exclude_themes"] = sorted(exc_themes)
+
+    if re.search(r"\b(yilbasi\w*|christmas|xmas|new\s*year\w*|noel\w*)\b", n):
+        f["required_themes"] = ["yilbasi"]
 
     clear = set()
     if re.search(r"\b(secmedim|istemedim|onemli degil|fark etmez|yanlis)\b", n):
@@ -1961,8 +1972,23 @@ def run(
     elif "country" in ui:
         st.get("filters", {}).pop("countries", None)
 
-    # Keep chat-derived filters across turns while letting active UI values win.
-    st["filters"] = {**st.get("filters", {}), **ui}
+    # Keep chat-derived filters across turns while letting active UI values win,
+    # and drop filters that were previously supplied by the UI and then removed.
+    chat_filters = dict(st.get("filters", {}))
+    previous_ui_keys = set(st.get("ui_filter_keys", []))
+    active_ui_keys = {k for k, v in ui.items() if v not in (None, "", False, [], {})}
+    for key in previous_ui_keys - active_ui_keys:
+        chat_filters.pop(key, None)
+    for k, v in ui.items():
+        if k == "genres":
+            if v:
+                chat_filters["genres"] = sorted(set(v))
+            else:
+                chat_filters.pop("genres", None)
+        elif v not in (None, "", False, [], {}):
+            chat_filters[k] = v
+    st["filters"] = chat_filters
+    st["ui_filter_keys"] = sorted(active_ui_keys)
 
     text = (text or "").strip()
     parsed_message = None

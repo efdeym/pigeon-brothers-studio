@@ -941,6 +941,65 @@ class ChatFilterTests(unittest.TestCase):
         self.assertEqual(["cin"], jinn_adjective.get("exclude_themes"))
         self.assertNotIn("country", jinn_adjective)
 
+    def test_cin_haric_and_cin_iceren_filmler_are_jinn_exclusions(self):
+        for phrase in (
+            "Cin hariç",
+            "Cin olmasın",
+            "Cin içeren film istemiyorum",
+        ):
+            with self.subTest(phrase=phrase):
+                filters = chat.parse_text(phrase, GENRES)["filters"]
+                self.assertEqual(["cin"], filters.get("exclude_themes"))
+                self.assertNotIn("country", filters)
+
+    def test_china_country_uses_country_filter_not_jinn_theme(self):
+        for phrase in ("Çin filmi istiyorum", "Çin yapımı filmler"):
+            with self.subTest(phrase=phrase):
+                filters = chat.parse_text(phrase, GENRES)["filters"]
+                self.assertEqual("CN", filters.get("country"))
+                self.assertNotIn("exclude_themes", filters)
+
+    def test_romantic_comedy_variants_include_both_genres(self):
+        for phrase in (
+            "Romantik komedi istiyorum",
+            "Rom-com",
+            "romantic comedy",
+        ):
+            with self.subTest(phrase=phrase):
+                filters = chat.parse_text(phrase, GENRES)["filters"]
+                self.assertEqual(["Comedy", "Romance"], filters["genres"])
+
+    def test_romance_and_comedy_parse_as_separate_single_genres(self):
+        romance = chat.parse_text("Romantik filmler", GENRES)["filters"]
+        comedy = chat.parse_text("Komedi filmleri", GENRES)["filters"]
+        self.assertEqual(["Romance"], romance["genres"])
+        self.assertNotIn("genres_all", romance)
+        self.assertEqual(["Comedy"], comedy["genres"])
+        self.assertNotIn("genres_all", comedy)
+
+    def test_turkish_violence_aversion_sets_supported_gore_exclusion(self):
+        for phrase in ("Şiddet istemiyorum", "Şiddet olmasın", "Kanlı sahneler olmasın"):
+            with self.subTest(phrase=phrase):
+                filters = chat.parse_text(phrase, GENRES)["filters"]
+                self.assertIn("gore", filters.get("exclude_themes", []))
+
+    def test_panel_removed_genre_is_not_restored_by_chat_state(self):
+        state = chat.new_state("normal")
+        state["filters"] = {"genres": ["Comedy", "Romance"], "genres_all": True}
+        state["ui_filter_keys"] = ["genres"]
+
+        result = chat.run(
+            "answer",
+            "",
+            "",
+            state,
+            "English",
+            {"genres": ["Comedy"]},
+            "normal",
+        )
+
+        self.assertEqual(["Comedy"], result["filters"]["genres"])
+
     def test_romantic_comedy_with_new_year_theme_does_not_raise(self):
         phrase = "ben romantik komedi olup hem de yılbaşı teması olsun istiyorum"
         parsed = chat.parse_text(phrase, GENRES)
