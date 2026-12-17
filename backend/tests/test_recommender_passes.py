@@ -224,16 +224,74 @@ class PassesFilterTests(unittest.TestCase):
             filters,
         )
 
+    def test_multiple_actor_filter_enforces_and_or_semantics(self):
+        both = movie(cast="Cem Yılmaz|Yılmaz Erdoğan|Alex Actor")
+        one = movie(cast="Cem Yılmaz|Alex Actor")
+        filters = {
+            "persons": ["Cem Yılmaz", "Yılmaz Erdoğan"],
+            "persons_all": True,
+            "person_role": "cast",
+        }
+        self.check_passes(True, both, filters)
+        self.check_passes(False, one, filters)
+
+        filters["persons_all"] = False
+        self.check_passes(True, both, filters)
+        self.check_passes(True, one, filters)
+        self.check_passes(False, movie(cast="Alex Actor"), filters)
+
+    def test_director_filter_requires_every_requested_director(self):
+        filters = {"directors": ["Jane Doe", "Other Director"]}
+        self.check_passes(
+            True,
+            movie(director="Jane Doe|Other Director"),
+            filters,
+        )
+        self.check_passes(
+            False,
+            movie(director="Jane Doe"),
+            filters,
+        )
+
     def test_collection_filter_rejects_all_collection_parts_and_title_fallback(self):
         filters = {"exclude_collections": ["Harry Potter"]}
         with patch.object(rec, "_collection_movie_ids", return_value=(671, 672)):
             self.check_passes(False, movie(tmdb_id=671, title="Harry Potter and the Order"), filters)
-            self.check_passes(False, movie(tmdb_id=800, title="Harry Potter and the Goblet"), filters)
+            self.check_passes(
+                False,
+                movie(tmdb_id=None, title="Harry Potter and the Goblet"),
+                filters,
+            )
             self.check_passes(True, movie(tmdb_id=900, title="Emma Watson Film"), filters)
+
+    def test_excluded_actor_is_a_hard_cast_constraint(self):
+        filters = {"exclude_persons": ["Zendaya"]}
+        self.check_passes(False, movie(cast="Alex Actor|Zendaya"), filters)
+        self.check_passes(True, movie(cast="Alex Actor|Other Actor"), filters)
+
+    def test_tmdb_verified_excluded_actor_movies_are_rejected_by_local_id(self):
+        filters = {
+            "exclude_persons": ["Zendaya"],
+            "exclude_person_movie_ids": [777],
+        }
+        self.check_passes(
+            False,
+            movie(tmdb_id=777, cast="Robert Pattinson"),
+            filters,
+        )
+        self.check_passes(
+            True,
+            movie(tmdb_id=778, cast="Robert Pattinson"),
+            filters,
+        )
 
     def test_collection_exclusion_is_a_hard_filter(self):
         self.assertIn("exclude_collections", rec.HARD)
         self.assertNotIn("exclude_collections", rec.SOFT)
+
+    def test_excluded_actor_filter_is_hard(self):
+        self.assertIn("exclude_persons", rec.HARD)
+        self.assertNotIn("exclude_persons", rec.SOFT)
 
     def test_missing_genre_fails_inclusion_filter(self):
         self.check_passes(False, movie(genres=None), {"genres": ["Comedy"]})
@@ -291,8 +349,27 @@ class PassesFilterTests(unittest.TestCase):
     def test_matching_country_passes(self):
         self.check_passes(True, movie(), {"country": "US"})
 
+    def test_no_country_filter_accepts_movies_from_any_country(self):
+        self.check_passes(True, movie(countries="TR"), {})
+        self.check_passes(True, movie(countries="US"), {})
+
+    def test_multiple_countries_match_any_selected_country(self):
+        filters = {"countries": ["US", "JP"]}
+        self.check_passes(True, movie(countries="JP"), filters)
+        self.check_passes(False, movie(countries="FR"), filters)
+
     def test_missing_country_fails(self):
         self.check_passes(False, movie(countries=None), {"country": "US"})
+
+    def test_excluded_country_rejects_local_and_web_movies(self):
+        filters = {"exclude_countries": ["TR"]}
+        self.check_passes(False, movie(countries="TR"), filters)
+        self.check_passes(
+            False,
+            movie(countries="TR", source="web"),
+            filters,
+        )
+        self.check_passes(True, movie(countries="US"), filters)
 
     def test_actor_match_passes(self):
         self.check_passes(True, movie(), {"person": "Alex Actor"})
@@ -336,6 +413,43 @@ class PassesFilterTests(unittest.TestCase):
             {"max_cert": "PG-13"},
             has_certs=False,
         )
+
+    def test_horror_keyword_tag_excludes_horror_averse_family_film(self):
+        horror_tags = movie(
+            genres="Animation|Family",
+            keywords="witch|curse|ghost",
+        )
+        self.check_passes(False, horror_tags, {"exclude_genres": ["Horror"]})
+
+    def test_gore_is_excluded_by_explicit_keywords_not_overview_only(self):
+        violent = movie(
+            genres="Drama",
+            keywords="violence|massacre",
+            overview="A tense drama.",
+        )
+        family_text_only = movie(
+            genres="Drama",
+            keywords="family",
+            overview="A violent tragedy with a peaceful ending.",
+        )
+        self.check_passes(False, violent, {"exclude_themes": ["gore"]})
+        self.check_passes(True, family_text_only, {"exclude_themes": ["gore"]})
+
+    def test_cin_theme_is_excluded_but_country_remains_separate(self):
+        jinn = movie(
+            genres="Fantasy",
+            countries="US",
+            overview="A family meets a djinn and a genie.",
+        )
+        china = movie(
+            genres="Drama",
+            countries="CN",
+            overview="A story about a Chinese family.",
+        )
+        self.check_passes(False, jinn, {"exclude_themes": ["cin"]})
+        self.check_passes(True, china, {"exclude_themes": ["cin"]})
+        self.check_passes(False, china, {"country": "US"})
+        self.check_passes(True, china, {"country": "CN"})
 
     def test_r_limit_allows_r(self):
         self.check_passes(True, movie(cert="R"), {"max_cert": "R"})

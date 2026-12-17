@@ -56,17 +56,20 @@ type Item = ItemBody & { id: number };
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-const TR_CHARS = /[çğıöşüÇĞİÖŞÜ]/;
 const TR_WORDS = new Set(["selam", "merhaba", "naber", "istiyorum", "olsun", "evet", "hayır", "hayir", "dizi", "izlemek", "türk", "aile", "komik", "korku", "ben", "bana", "öner", "oner", "ne", "nasıl", "nasil", "romantik", "komedi", "yilbasi", "film", "filmi", "filmler", "bir", "ve", "temali", "guzel", "cok", "icin", "olan"]);
 const EN_WORDS = new Set(["the", "is", "are", "what", "want", "movie", "movies", "film", "films", "something", "please", "hello", "hi", "yes", "no", "funny", "scary", "me", "my", "i", "like", "looking", "for", "romantic", "comedy", "christmas", "new", "year", "recommend", "watch", "with", "and", "a", "to", "do"]);
 
 function detectLang(text: string): Lang | null {
-  if (TR_CHARS.test(text)) return "Turkish";
-  const words = text.toLowerCase().match(/[a-zçğıöşü]+/g) ?? [];
+  const words = text.toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/ı/g, "i")
+    .match(/[a-z]+/g) ?? [];
   let tr = 0;
   let en = 0;
+  const turkishWords = new Set([...TR_WORDS, "naptin", "oynasin", "oynadigi", "cadilar", "bayrami", "turkiye", "turk"]);
   words.forEach((w) => {
-    if (TR_WORDS.has(w)) tr++;
+    if (turkishWords.has(w)) tr++;
     if (EN_WORDS.has(w)) en++;
   });
   return tr > en ? "Turkish" : en > tr ? "English" : null;
@@ -75,8 +78,14 @@ function detectLang(text: string): Lang | null {
 function describeFilters(f: Filters, tr: boolean): string {
   const parts: string[] = [];
   if (f.min_year || f.max_year) parts.push(`${f.min_year ?? "…"}–${f.max_year ?? "…"}`);
-  if (f.country) parts.push(`${tr ? "ülke" : "country"}: ${f.country}`);
+  const countries = [...new Set([...(f.countries ?? []), ...(f.country ? [f.country] : [])])];
+  if (countries.length) parts.push(`${tr ? "ülke" : "country"}: ${countries.join(", ")}`);
+  if (f.exclude_countries?.length) {
+    parts.push(`${tr ? "ülke hariç" : "exclude country"}: ${f.exclude_countries.join(", ")}`);
+  }
   if (f.person) parts.push(f.person);
+  if (f.persons?.length) parts.push(f.persons.join(f.persons_all === false ? " / " : " + "));
+  if (f.directors?.length) parts.push(`${tr ? "yönetmen" : "directors"}: ${f.directors.join(", ")}`);
   if (f.max_cert) parts.push(`${tr ? "yaş sınırı ≤" : "age ≤"} ${f.max_cert}`);
   if (f.max_runtime) parts.push(`≤ ${f.max_runtime} ${tr ? "dk" : "min"}`);
   if (f.min_rating) parts.push(`${tr ? "TMDB puanı" : "TMDB rating"} ≥ ${f.min_rating}`);
@@ -273,6 +282,8 @@ export default function App() {
   } else {
     next[key] = value as Filters[K];
   }
+  if (key === "countries") delete next.country;
+  if (key === "country") delete next.countries;
 
   syncFilters(next);
 };
@@ -290,7 +301,7 @@ const setYears = (a?: number, b?: number) => {
 };
   /** Turns an error into a chat message that says WHY nothing was found. */
   const explain = (e: unknown, active: Filters): { text: string; chips?: Chip[] } => {
-    const d = e instanceof ApiError && e.detail && typeof e.detail === "object"
+        const d = e instanceof ApiError && e.detail && typeof e.detail === "object"
       ? (e.detail as {
         code?: string;
         web?: string;
@@ -298,9 +309,11 @@ const setYears = (a?: number, b?: number) => {
         dropped?: string[];
         unrecognized_exclusions?: string[];
         unresolved_collections?: string[];
+        unresolved_exclusions?: string[];
         unresolved_people?: string[];
         suggestions?: Record<string, string>;
         required_themes?: string[];
+        actors?: string[];
         relaxable?: string[];
       })
       : null;
@@ -339,6 +352,34 @@ const setYears = (a?: number, b?: number) => {
         `"${phrase}" ifadesini tür ya da seri olarak tanıyamadım; diğer filtrelerle devam ettim.`,
       )
     ).join("\n");
+    if (d?.code === "UNRESOLVED_EXCLUSIONS") {
+      const series = (d.unresolved_exclusions ?? []).map((phrase) =>
+        tr(
+          `I couldn't verify "${phrase}" as a complete film series in the local catalog.`,
+          `"${phrase}" ifadesini yerel katalogda tam bir film serisi olarak doğrulayamadım.`,
+        )
+      );
+      const people = (d.unresolved_people ?? []).map((name) =>
+        tr(
+          `I couldn't match excluded actor "${name}" to local cast data.`,
+          `"${name}" hariç tutulan oyuncusunu yerel oyuncu verisinde eşleştiremedim.`,
+        )
+      );
+      return {
+        text: [
+          ...series,
+          ...people,
+          tr(
+            "I did not search or return films because that could violate your exclusion. Please clarify the exact series/actor, or clear filters to remove the restriction.",
+            "Hariç tutma kısıtını ihlal etmemek için arama yapmadım ve film döndürmedim. Lütfen seri/oyuncu adını netleştir ya da kısıtı kaldırmak için filtreleri temizle.",
+          ),
+        ].join("\n"),
+        chips: [
+          { id: "ui:clear", label: tr("Clear filters and retry", "Filtreleri temizle ve tekrar dene") },
+          { id: "ui:new", label: tr("New chat", "Yeni sohbet") },
+        ],
+      };
+    }
     if (d?.code === "THEME_NO_MATCH") {
       const themes = (d.required_themes ?? []).map((theme) =>
         theme === "yilbasi" ? tr("Christmas / New Year's", "Yılbaşı / Noel") : theme
@@ -362,6 +403,19 @@ const setYears = (a?: number, b?: number) => {
           `I couldn't find a film matching the ${theme} theme. Which filter should I relax while keeping the theme? ${options}.`,
           `${theme} temalı uygun film bulamadım. Temayı koruyarak hangi filtreyi gevşetelim? ${options}.`,
         ) + (exclusionWarning ? `\n${exclusionWarning}` : ""),
+      };
+    }
+    if (d?.code === "ACTORS_NO_COMMON_MOVIES") {
+      const actors = (d.actors ?? []).join(tr(" and ", " ve "));
+      return {
+        text: tr(
+          `I couldn't find a film featuring both ${actors} while matching the other filters. Which filter would you like to change?`,
+          `${actors} oyuncularının ikisinin de yer aldığı ve diğer filtrelere uyan bir film bulamadım. Hangi filtreyi değiştirmek istersin?`,
+        ),
+        chips: [
+          { id: "ui:clear", label: tr("Clear filters and retry", "Filtreleri temizle ve tekrar dene") },
+          { id: "ui:new", label: tr("New chat", "Yeni sohbet") },
+        ],
       };
     }
     if (d?.code === "NO_MATCH") {
@@ -654,7 +708,7 @@ const setYears = (a?: number, b?: number) => {
     if (!t || busy) return;
     setInput("");
     if (!chip) {
-      const nextLang = detectLang(t) ?? "English";
+      const nextLang = detectLang(t) ?? langRef.current;
       langRef.current = nextLang;
       setLangState(nextLang);
     }
@@ -961,7 +1015,7 @@ const handleDeleteChat = async (chatId: string) => {
           PIGEON BROTHERS STUDIO
         </h1>
 
-        <div className="grid gap-4 lg:grid-cols-[210px_minmax(0,1fr)_340px]">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-[210px_minmax(0,1fr)_340px]">
           <div className="min-w-0 space-y-4 lg:self-start">
             <ModePanel onPick={startMode} disabled={busy} />
             <ChatHistory
@@ -978,7 +1032,7 @@ onDelete={(id) => void handleDeleteChat(id)}
 />
           </div>
 
-          <section className="relative flex flex-col self-start overflow-hidden rounded-md border-[6px] border-double border-gold bg-gradient-to-b from-[#1b1214] to-cinema shadow-[0_0_60px_rgba(212,175,55,0.2)] lg:sticky lg:top-16 lg:h-[calc(100vh-5rem)]">
+          <section className="relative flex min-h-0 min-w-0 flex-col self-start overflow-hidden rounded-md border-[6px] border-double border-gold bg-gradient-to-b from-[#1b1214] to-cinema shadow-[0_0_60px_rgba(212,175,55,0.2)] lg:sticky lg:top-16 lg:h-[calc(100vh-5rem)]">
             <div className="flex shrink-0 items-center gap-3 border-b border-gold/30 bg-black/40 px-4 py-2">
               <SafeImage srcs={[ASSETS.images.projectionist]} alt="The Chief Projectionist" hint="512x512" className="h-12 w-12 rounded-full border-2 border-gold object-cover" />
               <span className="flex-1 font-display text-sm tracking-[0.25em] text-gold">THE CHIEF PROJECTIONIST</span>
@@ -988,7 +1042,7 @@ onDelete={(id) => void handleDeleteChat(id)}
             </div>
             {backendNote && <div className="shrink-0 bg-amber px-4 py-1.5 text-center font-mono text-xs text-black">⚠ {backendNote}</div>}
 
-            <div ref={boxRef} className="relative h-[62vh] space-y-4 overflow-y-auto px-4 py-4 lg:h-auto lg:min-h-0 lg:flex-1">
+            <div ref={boxRef} className="relative h-[62vh] min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4 lg:h-auto lg:min-h-0 lg:flex-1">
               {items.map((it, idx) => (
                 <div key={it.id} ref={idx === lastIdx ? lastRef : undefined}>
                   {it.kind === "bot" && (

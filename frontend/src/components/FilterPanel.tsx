@@ -1,4 +1,8 @@
-import { FALLBACK_COUNTRIES } from "../data/countries";
+
+
+
+
+	import { FALLBACK_COUNTRIES } from "../data/countries";
 import type { Facets, Filters } from "../types";
 import YearStrip from "./YearStrip";
 
@@ -21,6 +25,7 @@ interface Props {
 
 const sel = "mt-1 w-full rounded-sm border border-gold/40 bg-black px-3 py-2 text-base text-gold focus:border-amber focus:outline-none";
 const lab = "block text-sm text-cream/80";
+const checkbox = "h-4 w-4 accent-amber [color-scheme:dark]";
 
 const WEB_TEXT: Record<string, string> = {
   no_key: "No TMDB key in the backend, so internet search can't run. Copy keys.bat.example to keys.bat, add your key, and start with run_backend.bat.",
@@ -32,9 +37,18 @@ export default function FilterPanel(p: Props) {
   const num = (v: string) => (v ? Number(v) : undefined);
   const thisYear = new Date().getFullYear();
   const active = Object.keys(f).length;
-  const countries = facets?.countries ?? FALLBACK_COUNTRIES;
+  const countryOptions = facets?.countries ?? FALLBACK_COUNTRIES;
+  const selectedGenres = f.genres ?? [];
+  const selectedAvoidGenres = f.exclude_genres ?? [];
+  const selectedCountries = [...new Set([...(f.countries ?? []), ...(f.country ? [f.country] : [])])];
+  const toggleValue = (selected: string[], value: string, checked: boolean) => {
+    const next = new Set(selected);
+    if (checked) next.add(value);
+    else next.delete(value);
+    return [...next];
+  };
   return (
-    <aside className="space-y-4 rounded-sm border-2 border-gold/60 bg-black/50 p-4 text-base text-cream/90 lg:sticky lg:top-16 lg:h-[calc(100vh-5rem)] lg:self-start lg:overflow-y-auto">
+<aside className="min-w-0 space-y-4 rounded-sm border-2 border-gold/60 bg-black/50 p-4 text-base text-cream/90 lg:sticky lg:top-16 lg:h-[calc(100vh-5rem)] lg:max-h-[calc(100vh-5rem)] lg:self-start lg:overflow-y-auto">
       <h2 className="font-display text-xl text-gold">
         🎚️ Filters {active > 0 && <span className="ml-1 rounded-full bg-amber px-2 text-sm text-black">{active}</span>}
       </h2>
@@ -48,32 +62,123 @@ export default function FilterPanel(p: Props) {
         onChange={p.setYears}
       />
 
-      <label className={lab}>
-        Genre
-        <select className={sel} value={f.genres?.[0] ?? ""} onChange={(e) => p.setFilter("genres", e.target.value ? [e.target.value] : undefined)}>
-          <option value="">Any genre</option>
-          {facets?.genres.map((g) => <option key={g} value={g}>{g}</option>)}
-        </select>
+<fieldset className={lab}>
+  <legend>
+    Genre <span className="text-xs text-cream/50">(choose any number)</span>
+  </legend>
+
+  <div className="mt-1 max-h-40 overflow-y-auto rounded-sm border border-gold/40 bg-black px-3 py-2">
+    <label className="flex items-center gap-2 py-1">
+      <input
+        type="checkbox"
+        className={checkbox}
+        checked={selectedGenres.length === 0}
+        onChange={() => p.setFilter("genres", undefined)}
+      />
+      Any genre
+    </label>
+
+    {Array.from(
+      new Set([...(facets?.genres ?? []), ...selectedGenres])
+    ).map((genre) => (
+      <label key={genre} className="flex items-center gap-2 py-1">
+        <input
+          type="checkbox"
+          className={checkbox}
+          checked={selectedGenres.includes(genre)}
+          onChange={(e) =>
+            p.setFilter(
+              "genres",
+              toggleValue(selectedGenres, genre, e.target.checked)
+            )
+          }
+        />
+        {genre}
       </label>
-      <label className={lab}>
-        Avoid genre
-        <select className={sel} value={f.exclude_genres?.[0] ?? ""} onChange={(e) => p.setFilter("exclude_genres", e.target.value ? [e.target.value] : undefined)}>
-          <option value="">Nothing to avoid</option>
-          {facets?.genres.map((g) => <option key={g} value={g}>{g}</option>)}
-        </select>
-      </label>
-      <label className={lab}>
-        Country
-        <select className={sel} value={f.country ?? ""} onChange={(e) => p.setFilter("country", e.target.value || undefined)}>
-          <option value="">Any country</option>
-          {countries.map((c) => (
-            <option key={c.code} value={c.code}>
-              {c.name}{c.count ? ` (${c.count} local)` : ""}
-            </option>
+    ))}
+  </div>
+</fieldset>
+
+<label className={lab}>
+  Avoid genre
+  <select
+    className={sel}
+    value={f.exclude_genres?.[0] ?? ""}
+    onChange={(e) =>
+      p.setFilter(
+        "exclude_genres",
+        e.target.value ? [e.target.value] : undefined
+      )
+    }
+  >
+    <option value="">Nothing to avoid</option>
+    {facets?.genres.map((g) => (
+      <option key={g} value={g}>
+        {g}
+      </option>
+    ))}
+  </select>
+</label>
           ))}
-        </select>
+        </div>
+      </fieldset>
+      <fieldset className={lab}>
+        <legend>Avoid genre <span className="text-xs text-cream/50">(choose any number)</span></legend>
+        <div className="mt-1 max-h-32 overflow-y-auto rounded-sm border border-gold/40 bg-black px-3 py-2">
+          <label className="flex items-center gap-2 py-1">
+            <input
+              type="checkbox"
+              className={checkbox}
+              checked={selectedAvoidGenres.length === 0}
+              onChange={() => p.setFilter("exclude_genres", undefined)}
+            />
+            Nothing to avoid
+          </label>
+          {facets?.genres.map((genre) => (
+            <label key={genre} className="flex items-center gap-2 py-1">
+              <input
+                type="checkbox"
+                className={checkbox}
+                checked={selectedAvoidGenres.includes(genre)}
+                onChange={(e) => p.setFilter(
+                  "exclude_genres",
+                  toggleValue(selectedAvoidGenres, genre, e.target.checked),
+                )}
+              />
+              {genre}
+            </label>
+          ))}
+        </div>
+      </fieldset>
+      <fieldset className={lab}>
+        <legend>Country <span className="text-xs text-cream/50">(choose any number)</span></legend>
+        <div className="mt-1 max-h-40 overflow-y-auto rounded-sm border border-gold/40 bg-black px-3 py-2">
+          <label className="flex items-center gap-2 py-1">
+            <input
+              type="checkbox"
+              className={checkbox}
+              checked={selectedCountries.length === 0}
+              onChange={() => p.setFilter("countries", undefined)}
+            />
+            Any country
+          </label>
+          {countryOptions.map((country) => (
+            <label key={country.code} className="flex items-center gap-2 py-1">
+              <input
+                type="checkbox"
+                className={checkbox}
+                checked={selectedCountries.includes(country.code)}
+                onChange={(e) => p.setFilter(
+                  "countries",
+                  toggleValue(selectedCountries, country.code, e.target.checked),
+                )}
+              />
+              {country.name}{country.count ? ` (${country.count} local)` : ""}
+            </label>
+          ))}
+        </div>
         <span className="mt-1 block text-xs text-cream/50">Countries with no local films are searched on the internet.</span>
-      </label>
+      </fieldset>
       <label className={lab}>
         Age rating
         <select className={sel} value={f.max_cert ?? ""} onChange={(e) => p.setFilter("max_cert", e.target.value || undefined)}>
@@ -137,7 +242,7 @@ export default function FilterPanel(p: Props) {
   </select>
 </label>
       <label className="flex items-start gap-2 text-sm text-cream/80">
-        <input type="checkbox" className="mt-1" checked={p.web} onChange={(e) => p.setWeb(e.target.checked)} />
+        <input type="checkbox" className={`mt-1 ${checkbox}`} checked={p.web} onChange={(e) => p.setWeb(e.target.checked)} />
         <span>
           Search the internet too (TMDB)
           {p.web && p.webReason !== "ok" && (

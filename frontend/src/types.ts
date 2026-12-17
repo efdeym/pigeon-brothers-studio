@@ -45,13 +45,19 @@ export interface Filters {
   genres?: string[];
   genres_all?: boolean;
   exclude_genres?: string[];
+  exclude_persons?: string[];
   required_themes?: string[];
   exclude_themes?: string[];
   exclude_collections?: string[];
   exclude_people?: string[];
   country?: string;
+  countries?: string[];
+  exclude_countries?: string[];
   arthouse?: boolean;
   person?: string;
+  persons?: string[];
+  persons_all?: boolean;
+  directors?: string[];
   person_role?: "cast" | "director";
   max_cert?: string;
 }
