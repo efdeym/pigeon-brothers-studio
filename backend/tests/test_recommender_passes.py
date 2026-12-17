@@ -257,12 +257,41 @@ class PassesFilterTests(unittest.TestCase):
         filters = {"exclude_collections": ["Harry Potter"]}
         with patch.object(rec, "_collection_movie_ids", return_value=(671, 672)):
             self.check_passes(False, movie(tmdb_id=671, title="Harry Potter and the Order"), filters)
-            self.check_passes(False, movie(tmdb_id=800, title="Harry Potter and the Goblet"), filters)
+            self.check_passes(
+                False,
+                movie(tmdb_id=None, title="Harry Potter and the Goblet"),
+                filters,
+            )
             self.check_passes(True, movie(tmdb_id=900, title="Emma Watson Film"), filters)
+
+    def test_excluded_actor_is_a_hard_cast_constraint(self):
+        filters = {"exclude_persons": ["Zendaya"]}
+        self.check_passes(False, movie(cast="Alex Actor|Zendaya"), filters)
+        self.check_passes(True, movie(cast="Alex Actor|Other Actor"), filters)
+
+    def test_tmdb_verified_excluded_actor_movies_are_rejected_by_local_id(self):
+        filters = {
+            "exclude_persons": ["Zendaya"],
+            "exclude_person_movie_ids": [777],
+        }
+        self.check_passes(
+            False,
+            movie(tmdb_id=777, cast="Robert Pattinson"),
+            filters,
+        )
+        self.check_passes(
+            True,
+            movie(tmdb_id=778, cast="Robert Pattinson"),
+            filters,
+        )
 
     def test_collection_exclusion_is_a_hard_filter(self):
         self.assertIn("exclude_collections", rec.HARD)
         self.assertNotIn("exclude_collections", rec.SOFT)
+
+    def test_excluded_actor_filter_is_hard(self):
+        self.assertIn("exclude_persons", rec.HARD)
+        self.assertNotIn("exclude_persons", rec.SOFT)
 
     def test_missing_genre_fails_inclusion_filter(self):
         self.check_passes(False, movie(genres=None), {"genres": ["Comedy"]})

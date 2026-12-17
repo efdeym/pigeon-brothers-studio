@@ -90,6 +90,7 @@ class TestPersonPreference(unittest.TestCase):
     def test_structured_filters_preserve_multiple_actors_directors_and_country(self):
         payload = {
             "actors": ["Cem Yılmaz", "Yılmaz Erdoğan"],
+            "exclude_actors": [],
             "directors": ["Christopher Nolan"],
             "include_genres": ["Comedy"],
             "exclude_genres": [],
@@ -127,6 +128,7 @@ class TestPersonPreference(unittest.TestCase):
     def test_structured_or_actor_request_preserves_any_match_semantics(self):
         payload = {
             "actors": ["Cem Yılmaz", "Yılmaz Erdoğan"],
+            "exclude_actors": [],
             "directors": [],
             "include_genres": [],
             "exclude_genres": [],

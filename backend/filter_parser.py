@@ -12,6 +12,7 @@ FILTER_SCHEMA = {
     "type": "object",
     "properties": {
         "actors": {"type": "array", "items": {"type": "string"}},
+        "exclude_actors": {"type": "array", "items": {"type": "string"}},
         "directors": {"type": "array", "items": {"type": "string"}},
         "include_genres": {"type": "array", "items": {"type": "string"}},
         "exclude_genres": {"type": "array", "items": {"type": "string"}},
@@ -31,7 +32,7 @@ FILTER_SCHEMA = {
         "language": {"type": "string", "enum": ["English", "Turkish", "unknown"]},
     },
     "required": [
-        "actors", "directors", "include_genres", "exclude_genres",
+        "actors", "exclude_actors", "directors", "include_genres", "exclude_genres",
         "exclude_titles", "countries", "years", "max_runtime", "themes",
         "language",
     ],
@@ -39,7 +40,7 @@ FILTER_SCHEMA = {
 }
 
 _FIELDS = (
-    "actors", "directors", "include_genres", "exclude_genres",
+    "actors", "exclude_actors", "directors", "include_genres", "exclude_genres",
     "exclude_titles", "countries", "themes",
 )
 _GENITIVE_SUFFIX = re.compile(
@@ -77,9 +78,13 @@ SYSTEM_PROMPT = """Extract only the constraints explicitly present in the latest
 Return the required JSON object using the supplied schema and no other keys.
 
 Rules:
-- Keep every actor and director separately, including names joined by "and", "or", "ve",
+- Keep every included and excluded actor separately, and every director separately,
+  including names joined by "and", "or", "ve",
   or "veya". Preserve the person's spelling and remove Turkish possessive/genitive endings
   such as "Zendaya'nın", "zendaya nın", and "Tom Holland'ın".
+- Put an actor mentioned after "without", "doesn't feature", "do not include",
+  "exclude", "not starring", "no", "olmasın", "bulunmasın", "içermesin",
+  "hariç", or "istemiyorum" in exclude_actors, never actors.
 - A standalone likely person's name is an actor unless the message clearly identifies a
   director. Do not treat a viewing companion (girlfriend, family, friends) as a person filter.
   Do not invent actors from ordinary words, greetings, or companion phrases.
@@ -107,7 +112,9 @@ Examples:
 Message: "romantik komedi olup hem de yılbaşı teması olsun"
 JSON: {"actors":[],"directors":[],"include_genres":["Romance","Comedy"],"exclude_genres":[],"exclude_titles":[],"countries":[],"years":{"from":null,"to":null},"max_runtime":null,"themes":["yilbasi"],"language":"Turkish"}
 Message: "emma watson olsun ama harry potter olmasın"
-JSON: {"actors":["Emma Watson"],"directors":[],"include_genres":[],"exclude_genres":[],"exclude_titles":["Harry Potter"],"countries":[],"years":{"from":null,"to":null},"max_runtime":null,"themes":[],"language":"Turkish"}
+JSON: {"actors":["Emma Watson"],"exclude_actors":[],"directors":[],"include_genres":[],"exclude_genres":[],"exclude_titles":["Harry Potter"],"countries":[],"years":{"from":null,"to":null},"max_runtime":null,"themes":[],"language":"Turkish"}
+Message: "Recommend a film starring Robert Pattinson without Zendaya or the Twilight series"
+JSON: {"actors":["Robert Pattinson"],"exclude_actors":["Zendaya"],"directors":[],"include_genres":[],"exclude_genres":[],"exclude_titles":["Twilight"],"countries":[],"years":{"from":null,"to":null},"max_runtime":null,"themes":[],"language":"English"}
 Message: "romaantik olmasın, komedi olsun"
 JSON: {"actors":[],"directors":[],"include_genres":["Comedy"],"exclude_genres":["Romance"],"exclude_titles":[],"countries":[],"years":{"from":null,"to":null},"max_runtime":null,"themes":[],"language":"Turkish"}
 Message: "akşam kız arkadaşımla film izleyeceğiz, beni entelektüel gösterecek niş sanat filmleri öner"
@@ -130,6 +137,30 @@ def _dedupe(values: list[str]) -> list[str]:
         key = rec.norm_text(item)
         if item and key not in seen:
             result.append(item)
+            seen.add(key)
+    return result
+
+
+def _normalize_excluded_titles(
+    titles: list[str], excluded_actors: list[str]
+) -> list[str]:
+    result = []
+    seen = set()
+    for title in titles:
+        cleaned = title.strip()
+        for actor in excluded_actors:
+            cleaned = re.sub(
+                rf"(?<![a-z0-9]){re.escape(actor)}(?![a-z0-9])",
+                " ",
+                cleaned,
+                flags=re.IGNORECASE,
+            )
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" .,!?:;")
+        if not cleaned:
+            cleaned = title.strip()
+        key = rec.norm_text(rec._collection_core(cleaned))
+        if cleaned and key and key not in seen:
+            result.append(cleaned)
             seen.add(key)
     return result
 
@@ -181,6 +212,36 @@ def _is_standalone_person_message(text: str, people: list[str]) -> bool:
     return any(cleaned == rec.norm_text(person) for person in people)
 
 
+def _combine_adjacent_names(names: list[str], text: str) -> list[str]:
+    normalized_text = rec.norm_text(text)
+    ordered = []
+    for name in names:
+        normalized_name = rec.norm_text(name)
+        match = re.search(
+            rf"(?<![a-z0-9]){re.escape(normalized_name)}(?![a-z0-9])",
+            normalized_text,
+        )
+        if match:
+            ordered.append((match.start(), match.end(), name))
+    ordered.sort()
+    combined = []
+    i = 0
+    while i < len(ordered):
+        start, end, name = ordered[i]
+        parts = [name]
+        i += 1
+        while i < len(ordered):
+            next_start, next_end, next_name = ordered[i]
+            gap = normalized_text[end:next_start]
+            if gap and not gap.isspace():
+                break
+            parts.append(next_name)
+            end = next_end
+            i += 1
+        combined.append(" ".join(parts))
+    return combined
+
+
 def normalize(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict) or set(payload) != set(FILTER_SCHEMA["properties"]):
         raise ValueError("Structured filter response does not match the fixed schema")
@@ -194,6 +255,10 @@ def normalize(payload: dict[str, Any]) -> dict[str, Any]:
 
     normalized["actors"] = _dedupe([
         _clean_person_name(value) for value in normalized["actors"]
+        if _clean_person_name(value)
+    ])
+    normalized["exclude_actors"] = _dedupe([
+        _clean_person_name(value) for value in normalized["exclude_actors"]
         if _clean_person_name(value)
     ])
     normalized["directors"] = _dedupe([
@@ -213,13 +278,17 @@ def normalize(payload: dict[str, Any]) -> dict[str, Any]:
         canonical for value in normalized["exclude_genres"]
         if (canonical := rec._canonical_genre(value)) in _GENRES
     ])
-    normalized["exclude_titles"] = _dedupe(normalized["exclude_titles"])
+    normalized["exclude_titles"] = _normalize_excluded_titles(
+        normalized["exclude_titles"], normalized["exclude_actors"]
+    )
     normalized["countries"] = _dedupe([
         code for code in (_country_code(value) for value in normalized["countries"])
         if code
     ])
+    known_themes = set(rec.THEMES) | {"arthouse"}
     normalized["themes"] = _dedupe([
-        _theme_key(value) for value in themes
+        key for value in themes
+        if (key := _theme_key(value)).lstrip("!") in known_themes
     ])
 
     years = payload["years"]
@@ -279,6 +348,18 @@ def extract(text: str, model: str, context: dict[str, Any] | None = None) -> dic
             and not _is_standalone_person_message(text, [person])
         )
     ]
+    parsed["actors"] = _combine_adjacent_names(parsed["actors"], text)
+    parsed["exclude_actors"] = [
+        person for person in parsed["exclude_actors"]
+        if _person_is_mentioned(person, text)
+        and not (
+            set(rec.norm_text(person).split()) & _NON_PERSON_WORDS
+            and not _is_standalone_person_message(text, [person])
+        )
+    ]
+    parsed["exclude_actors"] = _combine_adjacent_names(
+        parsed["exclude_actors"], text
+    )
     parsed["directors"] = [
         person for person in parsed["directors"]
         if _person_is_mentioned(person, text)

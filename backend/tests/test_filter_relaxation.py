@@ -392,7 +392,7 @@ class FilterRelaxationTests(unittest.TestCase):
         self.assertIn('"person_role": "cast"', output.getvalue())
         self.assertIn('"exclude_collections": ["Harry Potter"]', output.getvalue())
 
-    def test_unknown_exclusion_does_not_stop_recommendation(self):
+    def test_unknown_series_exclusion_stops_search_and_requests_clarification(self):
         body = main.RecommendIn(
             mode="mood",
             text="comedy",
@@ -402,14 +402,99 @@ class FilterRelaxationTests(unittest.TestCase):
                 exclude_collections=["unfamiliar phrase"],
             ),
         )
-        with patch.object(rec, "_collection_movie_ids", return_value=()):
+        with patch.object(rec, "pick_model", return_value="mock-model"), patch.object(
+            rec, "to_english", return_value="comedy"
+        ), patch.object(rec, "embed_query", return_value=[0.0]), patch.object(
+            rec, "_collection_movie_ids", return_value=()
+        ), patch.object(rec, "gather") as gather:
+            with self.assertRaises(main.HTTPException) as raised:
+                main.recommend(body)
+
+        self.assertEqual(422, raised.exception.status_code)
+        self.assertEqual("UNRESOLVED_EXCLUSIONS", raised.exception.detail["code"])
+        self.assertEqual(
+            ["unfamiliar phrase"],
+            raised.exception.detail["unresolved_exclusions"],
+        )
+        gather.assert_not_called()
+
+    def test_unknown_excluded_actor_stops_search_and_requests_clarification(self):
+        body = main.RecommendIn(
+            mode="mood",
+            text="comedy",
+            count=1,
+            filters=main.Filters(exclude_persons=["Unlisted Actor"]),
+        )
+        with patch.object(rec, "pick_model", return_value="mock-model"), patch.object(
+            rec, "to_english", return_value="comedy"
+        ), patch.object(rec, "embed_query", return_value=[0.0]), patch.object(
+            rec, "local_person_match", return_value=None
+        ), patch.object(rec, "gather") as gather:
+            with self.assertRaises(main.HTTPException) as raised:
+                main.recommend(body)
+
+        self.assertEqual(422, raised.exception.status_code)
+        self.assertEqual(["Unlisted Actor"], raised.exception.detail["unresolved_people"])
+        gather.assert_not_called()
+
+    def test_tmdb_resolves_excluded_actor_missing_from_local_metadata(self):
+        body = main.RecommendIn(
+            mode="mood",
+            text="comedy",
+            count=1,
+            filters=main.Filters(exclude_persons=["Zendaya"]),
+        )
+        local_candidate = candidate("movie-local")
+        local_candidate["tmdb_id"] = 778
+        with patch.object(rec, "local_person_match", return_value=None), patch.object(
+            rec,
+            "excluded_person_movie_ids",
+            return_value=("Zendaya", (777,)),
+            create=True,
+        ):
             result, gather = self.recommend_with_mocked_pipeline(
-                body, ([candidate("movie-comedy", genres="Comedy")], [], False, "off")
+                body, ([local_candidate], [], False, "off")
             )
 
-        self.assertEqual(["unfamiliar phrase"], result["unrecognized_exclusions"])
-        self.assertEqual(["Comedy"], gather.call_args.args[1]["genres"])
-        self.assertNotIn("exclude_collections", gather.call_args.args[1])
+        self.assertEqual(["movie-local"], [pick["id"] for pick in result["picks"]])
+        effective_filters = gather.call_args.args[1]
+        self.assertEqual(["Zendaya"], effective_filters["exclude_persons"])
+        self.assertEqual([777], effective_filters["exclude_person_movie_ids"])
+
+    def test_swap_final_check_drops_excluded_actor_even_if_gather_returns_it(self):
+        body = main.RecommendIn(
+            mode="mood",
+            text="comedy",
+            count=1,
+            fast_swap=True,
+            filters=main.Filters(exclude_persons=["Zendaya"]),
+        )
+        contradictory = candidate("movie-123")
+        contradictory["cast"] = "Robert Pattinson|Zendaya"
+        with patch.object(rec, "local_person_match", return_value="Zendaya"), patch.object(
+            rec, "_collection_movie_ids", return_value=()
+        ):
+            with self.assertRaises(main.HTTPException) as raised:
+                self.recommend_with_mocked_pipeline(
+                    body, ([contradictory], [], False, "off")
+                )
+
+        self.assertEqual(404, raised.exception.status_code)
+        self.assertEqual("NO_MATCH", raised.exception.detail["code"])
+
+    def test_tmdb_web_source_is_never_returned_even_in_fast_swap(self):
+        body = main.RecommendIn(
+            mode="mood", text="comedy", count=1, fast_swap=True
+        )
+        outside_catalog = candidate("movie-123")
+        outside_catalog["source"] = "web"
+        with self.assertRaises(main.HTTPException) as raised:
+            self.recommend_with_mocked_pipeline(
+                body, ([outside_catalog], [], True, "ok")
+            )
+
+        self.assertEqual(404, raised.exception.status_code)
+        self.assertEqual("NO_MATCH", raised.exception.detail["code"])
 
     def test_series_lookup_error_is_logged_but_not_exposed(self):
         body = main.RecommendIn(
@@ -428,7 +513,10 @@ class FilterRelaxationTests(unittest.TestCase):
             with self.assertRaises(main.HTTPException) as raised:
                 main.recommend(body)
 
-        self.assertEqual(503, raised.exception.status_code)
+        self.assertEqual(422, raised.exception.status_code)
+        self.assertEqual(
+            "UNRESOLVED_EXCLUSIONS", raised.exception.detail["code"]
+        )
         self.assertNotIn("private TMDB failure detail", raised.exception.detail)
 
     def test_empty_candidates_map_to_no_match_api_error(self):

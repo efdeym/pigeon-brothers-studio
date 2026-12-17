@@ -169,11 +169,138 @@ class ChatFilterTests(unittest.TestCase):
         for text in requests:
             with self.subTest(text=text), patch.object(
                 chat.rec, "people_in_text", return_value=["Emma Watson"]
+            ), patch.object(
+                chat.rec, "titles_search", return_value=[{"title": "Harry Potter"}]
             ):
                 filters = chat.parse_text(text, GENRES)["filters"]
                 self.assertEqual(["harry potter"], filters["exclude_collections"])
                 self.assertEqual("Emma Watson", filters["person"])
                 self.assertEqual("cast", filters["person_role"])
+
+    def test_chat_negative_actor_and_series_constraints_are_separate(self):
+        requests = (
+            (
+                "Recommend a movie starring Robert Pattinson, but one that doesn't feature Zendaya and isn't part of the Twilight series.",
+                ["Robert Pattinson"],
+            ),
+            (
+                "Robert Pattinson olsun ama Zendaya bulunmasın, Alacakaranlık serisi hariç.",
+                ["Robert Pattinson"],
+            ),
+            (
+                "A film with Robert Pattinson without Zendaya, exclude Twilight saga.",
+                ["Robert Pattinson"],
+            ),
+            (
+                "Robert Pattinson olsun ama Zendaya içermesin ve Alacakaranlık serisi olmasın.",
+                ["Robert Pattinson"],
+            ),
+        )
+        for text, people in requests:
+            with self.subTest(text=text), patch.object(
+                chat.rec, "people_in_text", return_value=people
+            ), patch.object(chat.rec, "titles_search", return_value=[]):
+                filters = chat.parse_text(text, GENRES)["filters"]
+                self.assertEqual(["Zendaya"], filters["exclude_persons"])
+                self.assertEqual("Robert Pattinson", filters["person"])
+                expected_series = "alacakaranlik" if "Alacakaranlık" in text else "twilight"
+                self.assertEqual([expected_series], filters["exclude_collections"])
+
+    def test_structured_entities_remove_actor_leakage_and_duplicate_series(self):
+        text = (
+            "Recommend a movie starring Robert Pattinson, but one that doesn't "
+            "feature Zendaya and isn't part of the Twilight series."
+        )
+        structured = {
+            "actors": ["Robert Pattinson"],
+            "exclude_actors": ["Zendaya"],
+            "directors": [],
+            "include_genres": [],
+            "exclude_genres": [],
+            "exclude_titles": ["Zendaya Twilight", "Twilight series", "The Twilight Saga"],
+            "countries": [],
+            "years": {"from": None, "to": None},
+            "max_runtime": None,
+            "themes": [],
+            "language": "English",
+        }
+        state = chat.new_state("normal")
+        with patch.object(
+            chat.rec, "people_in_text", return_value=["Robert Pattinson"]
+        ), patch.object(
+            chat.rec, "pick_model", return_value="mock-model"
+        ), patch.object(
+            chat.filter_parser, "extract", return_value=structured
+        ):
+            result = chat.parse_user_message(
+                text, GENRES, state, model="mock-model"
+            )
+
+        filters = result["filters"]
+        self.assertEqual(["Robert Pattinson"], filters["persons"])
+        self.assertEqual(["Zendaya"], filters["exclude_persons"])
+        self.assertEqual(1, len(filters["exclude_collections"]))
+        self.assertEqual("twilight", chat.rec._collection_core(filters["exclude_collections"][0]))
+
+    def test_multiple_filters_and_person_roles_parse_together(self):
+        text = (
+            "A comedy directed by Christopher Nolan starring Robert Pattinson, "
+            "from Japan, between 1995-2010, under 100 minutes, minimum rating 7, "
+            "PG-13 or lower, without Zendaya and not part of the Twilight saga."
+        )
+        people = ["Christopher Nolan", "Robert Pattinson", "Zendaya"]
+        with patch.object(chat.rec, "people_in_text", return_value=people):
+            filters = chat.parse_text(text, GENRES)["filters"]
+
+        self.assertEqual(["Comedy"], filters["genres"])
+        self.assertEqual("Christopher Nolan", filters["directors"][0])
+        self.assertEqual("Robert Pattinson", filters["person"])
+        self.assertEqual("cast", filters["person_role"])
+        self.assertEqual("JP", filters["country"])
+        self.assertEqual((1995, 2010), (filters["min_year"], filters["max_year"]))
+        self.assertEqual(99, filters["max_runtime"])
+        self.assertEqual(7.0, filters["min_rating"])
+        self.assertEqual("PG-13", filters["max_cert"])
+        self.assertEqual(["Zendaya"], filters["exclude_persons"])
+        self.assertEqual(["twilight"], filters["exclude_collections"])
+
+    def test_unrelated_actor_answer_does_not_complete_age_slot(self):
+        state = chat.new_state("normal")
+        with patch.object(chat.rec, "pick_model", return_value=None):
+            first = chat.run(
+                "start", "Bana komedi öner", "", state,
+                "Turkish", {}, "normal",
+            )
+        self.assertEqual("age", first["state"]["slot"])
+        self.assertFalse(first["ready"])
+
+        with patch.object(chat.rec, "pick_model", return_value=None), patch.object(
+            chat.rec, "people_in_text", return_value=["Ezgi Mola"]
+        ), patch.object(
+            chat.rec, "search_person", return_value=["Ezgi Mola"]
+        ), patch.object(
+            chat.rec, "person_role", return_value="cast"
+        ):
+            second = chat.run(
+                "answer", "Ezgi Mola olsun içinde", "", first["state"],
+                "Turkish", {}, "normal",
+            )
+
+        self.assertEqual("Ezgi Mola", second["filters"]["person"])
+        self.assertNotIn("age", second["state"]["asked"])
+        self.assertEqual("age", second["state"]["slot"])
+        self.assertFalse(second["ready"])
+
+    def test_no_preference_skips_only_the_current_slot_and_preserves_filters(self):
+        state = chat.new_state("normal")
+        state["slot"] = "age"
+        state["filters"]["genres"] = ["Comedy"]
+
+        self.assertTrue(chat.absorb(state, "Fark etmez", "", GENRES, False))
+
+        self.assertIn("age", state["asked"])
+        self.assertEqual(["Comedy"], state["filters"]["genres"])
+        self.assertNotIn("max_cert", state["filters"])
 
     def test_series_extraction_does_not_treat_excluded_genres_as_collections(self):
         for text in ("No horror", "without comedy", "Drama olmasın", "No comedy anymore"):

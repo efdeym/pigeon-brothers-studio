@@ -49,6 +49,7 @@ class Filters(BaseModel):
     persons: list[str] = []
     persons_all: bool = True
     directors: list[str] = []
+    exclude_persons: list[str] = []
     person_role: str | None = None
     max_cert: str | None = None
 
@@ -296,20 +297,63 @@ def recommend(body: RecommendIn):
     exclude = set(body.exclude_ids) | db.excluded_ids()
     excluded_movies_fn = getattr(db, "excluded_movies", None)
     excluded_movies = excluded_movies_fn() if callable(excluded_movies_fn) else []
-    unrecognized_exclusions = []
+    unresolved_collections = []
+    unresolved_people = []
+    try:
+        for collection_name in filters.get("exclude_collections", []):
+            try:
+                if not rec._collection_movie_ids(collection_name):
+                    unresolved_collections.append(collection_name)
+            except rec.CollectionLookupError as err:
+                logger.warning(
+                    "Could not verify excluded film series %r: %s", collection_name, err
+                )
+                unresolved_collections.append(collection_name)
+        resolved_people = []
+        excluded_person_movie_ids = set()
+        for person_name in filters.get("exclude_persons", []):
+            local_person = rec.local_person_match(person_name)
+            try:
+                person, movie_ids = rec.excluded_person_movie_ids(person_name)
+            except rec.PersonLookupError as err:
+                if local_person is None:
+                    logger.warning(
+                        "Could not verify excluded actor %r: %s", person_name, err
+                    )
+                    unresolved_people.append(person_name)
+                else:
+                    logger.info(
+                        "Using local cast data for excluded actor %r: %s",
+                        local_person,
+                        err,
+                    )
+                    resolved_people.append(local_person)
+            else:
+                resolved_people.append(person)
+                excluded_person_movie_ids.update(movie_ids)
+        if "exclude_persons" in filters:
+            filters["exclude_persons"] = resolved_people
+            if not resolved_people:
+                filters.pop("exclude_persons")
+        if excluded_person_movie_ids:
+            filters["exclude_person_movie_ids"] = sorted(excluded_person_movie_ids)
+    except Exception as err:
+        logger.exception("Recommendation exclusion validation failed")
+        detail = (
+            "Hariç tutma kısıtlarını doğrulayamıyorum. Lütfen tekrar dene."
+            if lang == "Turkish" else
+            "I couldn't validate the exclusion filters. Please try again."
+        )
+        raise HTTPException(503, detail) from err
+    if unresolved_collections or unresolved_people:
+        raise HTTPException(422, {
+            "code": "UNRESOLVED_EXCLUSIONS",
+            "unresolved_exclusions": unresolved_collections,
+            "unresolved_people": unresolved_people,
+        })
+
     try:
         t = time.perf_counter()
-
-        resolved_collections = []
-        for collection_name in filters.get("exclude_collections", []):
-            if rec._collection_movie_ids(collection_name):
-                resolved_collections.append(collection_name)
-            else:
-                unrecognized_exclusions.append(collection_name)
-        if "exclude_collections" in filters:
-            filters["exclude_collections"] = resolved_collections
-            if not resolved_collections:
-                filters.pop("exclude_collections")
 
         gather_args = (
             vec, filters, locked_keys, exclude, body.count,
@@ -338,9 +382,11 @@ def recommend(body: RecommendIn):
 
     except rec.CollectionLookupError as err:
         print(f"[FILTERS] series exclusion lookup failed: {err}", flush=True)
-        raise HTTPException(
-            503, "Seri filtresi doğrulanamadı. Lütfen tekrar deneyin."
-        ) from err
+        raise HTTPException(422, {
+            "code": "UNRESOLVED_EXCLUSIONS",
+            "unresolved_exclusions": filters.get("exclude_collections", []),
+            "unresolved_people": [],
+        }) from err
     except Exception:
         logger.exception("Recommendation search failed")
         detail = (
@@ -361,20 +407,12 @@ def recommend(body: RecommendIn):
                 "web": web_note,
                 "relaxed": bool(dropped),
                 "dropped": dropped,
-                **(
-                    {"unrecognized_exclusions": unrecognized_exclusions}
-                    if unrecognized_exclusions else {}
-                ),
             })
         if filters.get("required_themes"):
             raise HTTPException(404, {
                 "code": "THEME_NO_MATCH",
                 "required_themes": filters["required_themes"],
                 "web": web_note,
-                **(
-                    {"unrecognized_exclusions": unrecognized_exclusions}
-                    if unrecognized_exclusions else {}
-                ),
                 "relaxable": [
                     "genres", "min_year", "max_year", "country", "countries", "max_cert",
                     "max_runtime", "min_rating", "person",
@@ -385,10 +423,6 @@ def recommend(body: RecommendIn):
             "web": web_note,
             "relaxed": bool(dropped),
             "dropped": dropped,
-            **(
-                {"unrecognized_exclusions": unrecognized_exclusions}
-                if unrecognized_exclusions else {}
-            ),
         })
 
     if body.fast_swap:
@@ -426,7 +460,10 @@ def recommend(body: RecommendIn):
     effective_filters = dict(filters)
     for key in dropped:
         effective_filters.pop(key, None)
-    picks = [pick for pick in picks if rec.passes(pick, effective_filters)]
+    picks = [
+        pick for pick in picks
+        if pick.get("source") != "web" and rec.passes(pick, effective_filters)
+    ]
     if not picks:
         if (
             effective_filters.get("persons")
@@ -445,10 +482,6 @@ def recommend(body: RecommendIn):
             "web": web_note,
             "relaxed": bool(dropped),
             "dropped": dropped,
-            **(
-                {"unrecognized_exclusions": unrecognized_exclusions}
-                if unrecognized_exclusions else {}
-            ),
         })
     try:
         picks = rec.localize_picks(picks, lang, model)
@@ -468,10 +501,6 @@ def recommend(body: RecommendIn):
         "relaxed": bool(dropped),
         "dropped": dropped,
         "used_web": used_web,
-        **(
-            {"unrecognized_exclusions": unrecognized_exclusions}
-            if unrecognized_exclusions else {}
-        ),
         "query": english,
         "picks": [
             rec.card(
