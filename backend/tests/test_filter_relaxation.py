@@ -108,14 +108,14 @@ class FilterRelaxationTests(unittest.TestCase):
                 [0.0], filters, {"min_rating", "min_year"}, set(),
                 need=2, use_web=False,
             )
-        self.assertEqual(["genres", "max_runtime", "max_year"], dropped)
+        self.assertEqual(["genres", "max_year"], dropped)
         self.assertEqual(["movie-1", "movie-2"], [item["id"] for item in found])
         self.assertEqual(
-            ["genres", "min_rating", "max_runtime", "min_year", "max_year"],
+            ["genres", "min_year", "max_year"],
             [key for key in rec.SOFT],
         )
         self.assertEqual(
-            {"min_rating", "min_year"},
+            {"min_rating", "max_runtime", "min_year"},
             set(observed_filters[-1]),
         )
 
@@ -251,6 +251,45 @@ class FilterRelaxationTests(unittest.TestCase):
         self.assertEqual({}, gather.call_args.args[1])
         self.assertNotIn("country", gather.call_args.args[1])
         self.assertNotIn("original_language", gather.call_args.args[1])
+
+    def test_plain_english_request_has_no_country_filter_when_ui_language_is_turkish(self):
+        body = main.RecommendIn(
+            mode="mood",
+            text="Recommend me a film",
+            lang="Turkish",
+            count=1,
+        )
+        _, gather = self.recommend_with_mocked_pipeline(
+            body, ([candidate("movie-1")], [], False, "off")
+        )
+
+        self.assertEqual({}, gather.call_args.args[1])
+
+    def test_chat_endpoint_hides_internal_state_errors_and_logs_them(self):
+        body = main.ChatIn(text="türk olmasın", lang="Turkish")
+        with self.assertLogs(main.logger, level="ERROR"), patch.object(
+            main.chat, "run", side_effect=KeyError("moods")
+        ):
+            with self.assertRaises(main.HTTPException) as raised:
+                main.chat_endpoint(body)
+
+        self.assertEqual(500, raised.exception.status_code)
+        self.assertNotIn("moods", raised.exception.detail)
+        self.assertNotIn("Film index not ready", raised.exception.detail)
+
+    def test_chat_endpoint_requires_structured_filter_parsing(self):
+        body = main.ChatIn(text="recommend a comedy", lang="English")
+        with self.assertLogs(main.logger, level="ERROR"), patch.object(
+            main.chat,
+            "run",
+            side_effect=main.chat.StructuredFilterError("internal parser detail"),
+        ) as run:
+            with self.assertRaises(main.HTTPException) as raised:
+                main.chat_endpoint(body)
+
+        self.assertEqual(503, raised.exception.status_code)
+        self.assertNotIn("internal parser detail", raised.exception.detail)
+        self.assertTrue(run.call_args.kwargs["strict_structured"])
 
     def test_old_turkish_transcript_does_not_override_undetected_new_message(self):
         body = main.RecommendIn(
@@ -412,6 +451,32 @@ class FilterRelaxationTests(unittest.TestCase):
             raised.exception.detail,
         )
 
+    def test_no_shared_actor_movie_returns_explicit_error_without_dropping_filter(self):
+        actors = ["Cem Yılmaz", "Yılmaz Erdoğan"]
+        body = main.RecommendIn(
+            mode="mood",
+            text="films featuring both actors",
+            count=1,
+            filters=main.Filters(
+                persons=actors,
+                persons_all=True,
+                person_role="cast",
+            ),
+        )
+        with patch.object(rec, "pick_model", return_value="mock-model"), patch.object(
+            rec, "to_english", return_value="films featuring both actors"
+        ), patch.object(rec, "embed_query", return_value=[0.0]), patch.object(
+            rec, "gather", return_value=([], [], False, "ok")
+        ) as gather:
+            with self.assertRaises(main.HTTPException) as raised:
+                main.recommend(body)
+
+        self.assertEqual(404, raised.exception.status_code)
+        self.assertEqual("ACTORS_NO_COMMON_MOVIES", raised.exception.detail["code"])
+        self.assertEqual(actors, raised.exception.detail["actors"])
+        self.assertEqual(actors, gather.call_args.args[1]["persons"])
+        self.assertTrue(gather.call_args.args[1]["persons_all"])
+
     def test_turkish_response_language_does_not_add_country_and_theme_no_match_is_explicit(self):
         body = main.RecommendIn(
             mode="mood",
@@ -452,7 +517,10 @@ class FilterRelaxationTests(unittest.TestCase):
             with self.assertRaises(main.HTTPException) as raised:
                 main.recommend(body)
         self.assertEqual(503, raised.exception.status_code)
-        self.assertIn("Film index not ready", raised.exception.detail)
+        self.assertEqual(
+            "I couldn't access the film library just now. Please try again.",
+            raised.exception.detail,
+        )
 
     def test_health_exposes_web_reason_expected_by_frontend(self):
         with patch.object(rec, "index_size", return_value=0), patch.object(

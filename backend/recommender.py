@@ -49,7 +49,11 @@ FAMILY_GENRE_ID = 10751
 HARD = {
     "max_cert",
     "country",
+    "countries",
+    "exclude_countries",
     "person",
+    "persons",
+    "directors",
     "exclude_genres",
     "exclude_themes",
     "exclude_collections",
@@ -172,6 +176,7 @@ TR_WORDS = {
     "dizi", "izlemek", "türk", "aile", "komik", "korku", "ben", "bana", "öner",
     "oner", "ne", "nasıl", "nasil", "romantik", "komedi", "yilbasi", "film",
     "filmi", "filmler", "bir", "ve", "temali", "guzel", "cok", "icin", "olan",
+    "naptin", "oynasin", "oynadigi", "cadilar", "bayrami", "turkiye", "turk",
 }
 EN_WORDS = {
     "the", "is", "are", "what", "want", "movie", "movies", "film", "films",
@@ -265,11 +270,14 @@ def is_online() -> bool:
 
 
 def detect_lang(text: str) -> str | None:
-    if TR_CHARS.search(text):
-        return "Turkish"
-    words = re.findall(r"[a-zçğıöşü]+", text.lower())
-    tr = sum(w in TR_WORDS for w in words)
-    en = sum(w in EN_WORDS for w in words)
+    words = [
+        norm_text(word)
+        for word in re.findall(r"[a-zçğıöşü]+", text.lower())
+    ]
+    tr_words = {norm_text(word) for word in TR_WORDS}
+    en_words = {norm_text(word) for word in EN_WORDS}
+    tr = sum(word in tr_words for word in words)
+    en = sum(word in en_words for word in words)
     return "Turkish" if tr > en else "English" if en > tr and en else None
 
 
@@ -722,6 +730,14 @@ def embed_query(text: str) -> np.ndarray:
     )
     return v / (np.linalg.norm(v) + 1e-9)
 
+
+def _selected_countries(f: dict) -> list[str]:
+    countries = list(f.get("countries") or [])
+    if f.get("country"):
+        countries.append(f["country"])
+    return list(dict.fromkeys(countries))
+
+
 def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
     """Extra candidates from TMDB discover. Returns (candidates, note)."""
     st = web_status()
@@ -734,8 +750,9 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
             for name in f.get("exclude_collections", [])
             for movie_id in _collection_movie_ids(name)
         }
+        selected_countries = _selected_countries(f)
         p: dict = {"sort_by": "vote_count.desc", "include_adult": "false",
-                   "vote_count.gte": 10 if f.get("country") else 30}
+                   "vote_count.gte": 10 if selected_countries else 30}
         if f.get("arthouse"):
             p.update({
                 "sort_by": "popularity.asc",
@@ -743,8 +760,8 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
                 "vote_count.gte": ARTHOUSE_MIN_VOTES,
                 "vote_count.lte": ARTHOUSE_MAX_VOTES,
             })
-        if f.get("country"):
-            p["with_origin_country"] = f["country"]
+        if selected_countries:
+            p["with_origin_country"] = "|".join(selected_countries)
         if f.get("min_year"):
             p["primary_release_date.gte"] = f"{f['min_year']}-01-01"
         if f.get("max_year"):
@@ -764,7 +781,34 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
         if f.get("max_cert") in CERT_ORDER:
             p["certification_country"] = "US"
             p["certification.lte"] = f["max_cert"]
-        if f.get("person"):
+        requested_people = f.get("persons", [])
+        requested_directors = f.get("directors", [])
+        if requested_people or requested_directors:
+            for names, parameter in (
+                (requested_people, "with_cast"),
+                (requested_directors, "with_crew"),
+            ):
+                if not names:
+                    continue
+                person_ids = []
+                for person_name in names:
+                    results = tmdb_get("/search/person", query=person_name).get("results", [])
+                    match = next(
+                        (
+                            person for person in results
+                            if norm_text(person.get("name", "")) == norm_text(person_name)
+                        ),
+                        None,
+                    )
+                    if not match:
+                        return [], "ok"
+                    person_ids.append(str(match["id"]))
+                separator = (
+                    "|" if parameter == "with_cast" and not f.get("persons_all", True)
+                    else ","
+                )
+                p[parameter] = separator.join(person_ids)
+        elif f.get("person"):
             found = tmdb_get("/search/person", query=f["person"]).get("results", [])
             if not found:
                 return [], "ok"
@@ -794,6 +838,26 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
                 date = m.get("release_date") or ""
                 if cid in exclude or len(date) < 4:
                     continue
+                details = None
+                movie_countries = m.get("origin_country")
+                if not isinstance(movie_countries, list):
+                    movie_countries = []
+                if f.get("exclude_countries") and not movie_countries:
+                    try:
+                        details = tmdb_get(f"/movie/{m['id']}")
+                        movie_countries = [
+                            country.get("iso_3166_1")
+                            for country in details.get("production_countries", [])
+                            if country.get("iso_3166_1")
+                        ]
+                    except Exception as err:
+                        print(
+                            f"[FILTERS] country exclusion verification failed for movie {m['id']}: {err}",
+                            flush=True,
+                        )
+                        continue
+                if set(movie_countries) & set(f.get("exclude_countries", [])):
+                    continue
                 if (
                     int(m["id"]) in excluded_collection_ids
                     or any(_collection_title_matches(m, name) for name in f.get("exclude_collections", []))
@@ -801,7 +865,50 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
                     continue
                 cast_names = []
                 director_names = []
-                if f.get("person") and f.get("person_role") in ("cast", "director"):
+                if requested_people or requested_directors:
+                    print(
+                        "[FILTERS] TMDB credit verification "
+                        + json.dumps(
+                            {
+                                "movie_id": m["id"],
+                                "actors": requested_people,
+                                "directors": requested_directors,
+                                "persons_all": f.get("persons_all", True),
+                            },
+                            ensure_ascii=False,
+                            sort_keys=True,
+                        ),
+                        flush=True,
+                    )
+                    credits = tmdb_get(f"/movie/{m['id']}/credits")
+                    cast_names = [
+                        person["name"] for person in credits.get("cast", [])
+                        if person.get("name")
+                    ]
+                    cast_keys = {norm_text(name) for name in cast_names}
+                    matched_actors = [
+                        name for name in requested_people if norm_text(name) in cast_keys
+                    ]
+                    if requested_people and f.get("persons_all", True):
+                        if len(matched_actors) != len(requested_people):
+                            continue
+                    elif requested_people and not matched_actors:
+                        continue
+                    director_names = [
+                        person["name"] for person in credits.get("crew", [])
+                        if person.get("name") and person.get("job") == "Director"
+                    ]
+                    director_keys = {norm_text(name) for name in director_names}
+                    if any(norm_text(name) not in director_keys for name in requested_directors):
+                        continue
+                    matched_keys = {norm_text(name) for name in matched_actors}
+                    cast_names = [
+                        next(name for name in cast_names if norm_text(name) == norm_text(actor))
+                        for actor in matched_actors
+                    ] + [
+                        name for name in cast_names if norm_text(name) not in matched_keys
+                    ]
+                elif f.get("person") and f.get("person_role") in ("cast", "director"):
                     print(
                         "[FILTERS] TMDB credit verification "
                         + json.dumps(
@@ -840,7 +947,8 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
 
                 if f.get("max_runtime"):
                     try:
-                        details = tmdb_get(f"/movie/{m['id']}")
+                        if details is None:
+                            details = tmdb_get(f"/movie/{m['id']}")
                         runtime = details.get("runtime") or 0
                     except Exception:
                         continue
@@ -858,13 +966,15 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
                     or float(m.get("vote_average") or 0) < ARTHOUSE_MIN_RATING
                 ):
                     continue
+                movie_countries = movie_countries or selected_countries
                 out.append({
                     "id": cid, "tmdb_id": m["id"], "title": m.get("title", ""), "year": int(date[:4]),
                     "type": "movie", "genres": "|".join(by_id[g] for g in m.get("genre_ids", []) if g in by_id),
                     "rating": m.get("vote_average", 0), "runtime": runtime,
                     "vote_count": vote_count, "popularity": popularity,
                     "director": "|".join(director_names), "cast": "|".join(cast_names),
-                    "countries": f.get("country", ""), "country_names": country_name(f["country"]) if f.get("country") else "",
+                    "countries": "|".join(movie_countries),
+                    "country_names": ", ".join(country_name(code) for code in movie_countries),
                     "overview": ov if len(ov) > 40 else "No English synopsis available.",
                     "_emb": ov if len(ov) > 40 else "", "imdb_id": "", "cert": "", "source": "web",
                     "_matched_themes": [
@@ -1001,7 +1111,7 @@ def people_search(q: str, limit: int = 8) -> list[str]:
 
 
 def search_person(q: str, limit: int = 8) -> list[str]:
-    """Search TMDB person records first, falling back to local credits."""
+    """Search TMDB person records for explicit chat filter validation."""
     query = q.strip()
     if len(norm_text(query)) < 2:
         return []
@@ -1019,11 +1129,6 @@ def search_person(q: str, limit: int = 8) -> list[str]:
         except Exception as err:  # noqa: BLE001
             print(f"[FILTERS] TMDB person search failed: {err}", flush=True)
 
-    if names:
-        return names[:limit]
-    for name in _local_people_search(query, limit):
-        if name not in names:
-            names.append(name)
     return names[:limit]
 
 
@@ -1197,6 +1302,19 @@ def passes(m: dict, f: dict) -> bool:
     ):
         return False
 
+    if f.get("persons"):
+        wanted_people = {norm_text(person) for person in f["persons"]}
+        cast_people = {norm_text(person) for person in split(m.get("cast"))}
+        if f.get("persons_all", True):
+            if not wanted_people <= cast_people:
+                return False
+        elif not wanted_people & cast_people:
+            return False
+    if f.get("directors"):
+        wanted_directors = {norm_text(person) for person in f["directors"]}
+        movie_directors = {norm_text(person) for person in split(m.get("director"))}
+        if not wanted_directors <= movie_directors:
+            return False
     if f.get("person") and (not web or f.get("person_role")):
         wanted_person = norm_text(f["person"])
         role = f.get("person_role")
@@ -1207,10 +1325,14 @@ def passes(m: dict, f: dict) -> bool:
         if wanted_person not in {norm_text(person) for person in people}:
             return False
 
-    if web:  # country and age rating were already applied by TMDB
-        return True
-    if f.get("country") and f["country"] not in split(m.get("countries")):
+    selected_countries = set(_selected_countries(f))
+    if selected_countries and not selected_countries.intersection(split(m.get("countries"))):
         return False
+    excluded_countries = set(f.get("exclude_countries", []))
+    if excluded_countries.intersection(split(m.get("countries"))):
+        return False
+    if web:  # age rating was already applied by TMDB
+        return True
     cap = f.get("max_cert")
     if cap in CERT_ORDER:
         raw_cert = m.get("cert")
@@ -1355,7 +1477,7 @@ def search(
 
 def _wants_web(f: dict, local: list, need: int) -> bool:
     return bool(
-        f.get("country") or f.get("required_themes") or f.get("exclude_collections")
+        _selected_countries(f) or f.get("required_themes") or f.get("exclude_collections")
         or f.get("arthouse")
     ) or len(local) < need
 
@@ -1705,20 +1827,30 @@ def imdb_rating(imdb_id: str) -> float | None:
 
 
 def card(
-    p: dict, i: int, required_actor: str | None = None, lang: str = "English"
+    p: dict,
+    i: int,
+    required_actor: str | None = None,
+    lang: str = "English",
+    required_actors: list[str] | None = None,
 ) -> dict:
     imdb_id = p.get("imdb_id", "")
     cast = split(p.get("cast"))
-    if required_actor:
-        normalized_actor = norm_text(required_actor)
-        matched_actor = next(
-            (person for person in cast if norm_text(person) == normalized_actor),
-            None,
-        )
-        if not matched_actor:
-            raise ValueError(f"Selected movie does not include required actor: {required_actor}")
-        cast = [matched_actor] + [
-            person for person in cast if norm_text(person) != normalized_actor
+    actors = list(required_actors or [])
+    if required_actor and required_actor not in actors:
+        actors.append(required_actor)
+    if actors:
+        matched_actors = []
+        for actor in actors:
+            matched_actor = next(
+                (person for person in cast if norm_text(person) == norm_text(actor)),
+                None,
+            )
+            if not matched_actor:
+                raise ValueError(f"Selected movie does not include required actor: {actor}")
+            matched_actors.append(matched_actor)
+        matched_keys = {norm_text(person) for person in matched_actors}
+        cast = matched_actors + [
+            person for person in cast if norm_text(person) not in matched_keys
         ]
     countries = split(p.get("countries"))
     if countries:

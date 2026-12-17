@@ -56,17 +56,20 @@ type Item = ItemBody & { id: number };
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-const TR_CHARS = /[çğıöşüÇĞİÖŞÜ]/;
 const TR_WORDS = new Set(["selam", "merhaba", "naber", "istiyorum", "olsun", "evet", "hayır", "hayir", "dizi", "izlemek", "türk", "aile", "komik", "korku", "ben", "bana", "öner", "oner", "ne", "nasıl", "nasil", "romantik", "komedi", "yilbasi", "film", "filmi", "filmler", "bir", "ve", "temali", "guzel", "cok", "icin", "olan"]);
 const EN_WORDS = new Set(["the", "is", "are", "what", "want", "movie", "movies", "film", "films", "something", "please", "hello", "hi", "yes", "no", "funny", "scary", "me", "my", "i", "like", "looking", "for", "romantic", "comedy", "christmas", "new", "year", "recommend", "watch", "with", "and", "a", "to", "do"]);
 
 function detectLang(text: string): Lang | null {
-  if (TR_CHARS.test(text)) return "Turkish";
-  const words = text.toLowerCase().match(/[a-zçğıöşü]+/g) ?? [];
+  const words = text.toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/ı/g, "i")
+    .match(/[a-z]+/g) ?? [];
   let tr = 0;
   let en = 0;
+  const turkishWords = new Set([...TR_WORDS, "naptin", "oynasin", "oynadigi", "cadilar", "bayrami", "turkiye", "turk"]);
   words.forEach((w) => {
-    if (TR_WORDS.has(w)) tr++;
+    if (turkishWords.has(w)) tr++;
     if (EN_WORDS.has(w)) en++;
   });
   return tr > en ? "Turkish" : en > tr ? "English" : null;
@@ -75,8 +78,14 @@ function detectLang(text: string): Lang | null {
 function describeFilters(f: Filters, tr: boolean): string {
   const parts: string[] = [];
   if (f.min_year || f.max_year) parts.push(`${f.min_year ?? "…"}–${f.max_year ?? "…"}`);
-  if (f.country) parts.push(`${tr ? "ülke" : "country"}: ${f.country}`);
+  const countries = [...new Set([...(f.countries ?? []), ...(f.country ? [f.country] : [])])];
+  if (countries.length) parts.push(`${tr ? "ülke" : "country"}: ${countries.join(", ")}`);
+  if (f.exclude_countries?.length) {
+    parts.push(`${tr ? "ülke hariç" : "exclude country"}: ${f.exclude_countries.join(", ")}`);
+  }
   if (f.person) parts.push(f.person);
+  if (f.persons?.length) parts.push(f.persons.join(f.persons_all === false ? " / " : " + "));
+  if (f.directors?.length) parts.push(`${tr ? "yönetmen" : "directors"}: ${f.directors.join(", ")}`);
   if (f.max_cert) parts.push(`${tr ? "yaş sınırı ≤" : "age ≤"} ${f.max_cert}`);
   if (f.max_runtime) parts.push(`≤ ${f.max_runtime} ${tr ? "dk" : "min"}`);
   if (f.min_rating) parts.push(`${tr ? "TMDB puanı" : "TMDB rating"} ≥ ${f.min_rating}`);
@@ -272,6 +281,8 @@ export default function App() {
   } else {
     next[key] = value as Filters[K];
   }
+  if (key === "countries") delete next.country;
+  if (key === "country") delete next.countries;
 
   syncFilters(next);
 };
@@ -297,6 +308,7 @@ const setYears = (a?: number, b?: number) => {
         dropped?: string[];
         unrecognized_exclusions?: string[];
         required_themes?: string[];
+        actors?: string[];
         relaxable?: string[];
       })
       : null;
@@ -330,6 +342,19 @@ const setYears = (a?: number, b?: number) => {
           `I couldn't find a film matching the ${theme} theme. Which filter should I relax while keeping the theme? ${options}.`,
           `${theme} temalı uygun film bulamadım. Temayı koruyarak hangi filtreyi gevşetelim? ${options}.`,
         ) + (exclusionWarning ? `\n${exclusionWarning}` : ""),
+      };
+    }
+    if (d?.code === "ACTORS_NO_COMMON_MOVIES") {
+      const actors = (d.actors ?? []).join(tr(" and ", " ve "));
+      return {
+        text: tr(
+          `I couldn't find a film featuring both ${actors} while matching the other filters. Which filter would you like to change?`,
+          `${actors} oyuncularının ikisinin de yer aldığı ve diğer filtrelere uyan bir film bulamadım. Hangi filtreyi değiştirmek istersin?`,
+        ),
+        chips: [
+          { id: "ui:clear", label: tr("Clear filters and retry", "Filtreleri temizle ve tekrar dene") },
+          { id: "ui:new", label: tr("New chat", "Yeni sohbet") },
+        ],
       };
     }
     if (d?.code === "NO_MATCH") {
@@ -622,7 +647,7 @@ const setYears = (a?: number, b?: number) => {
     if (!t || busy) return;
     setInput("");
     if (!chip) {
-      const nextLang = detectLang(t) ?? "English";
+      const nextLang = detectLang(t) ?? langRef.current;
       langRef.current = nextLang;
       setLangState(nextLang);
     }
