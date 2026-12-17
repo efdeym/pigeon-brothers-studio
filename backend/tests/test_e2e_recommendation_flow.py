@@ -75,10 +75,24 @@ class EndToEndRecommendationFlowTests(unittest.TestCase):
                 ["Akira Kurosawa"] if text.casefold() == "akira kurosawa" else []
             ),
         )
+        self.people_in_text = patch.object(
+            main.chat.rec, "people_in_text", return_value=[]
+        )
+        self.person_role = patch.object(
+            main.chat.rec,
+            "person_role",
+            side_effect=lambda name: (
+                "director" if name == "Akira Kurosawa" else "cast"
+            ),
+        )
         self.facets.start()
         self.people.start()
+        self.people_in_text.start()
+        self.person_role.start()
         self.addCleanup(self.facets.stop)
         self.addCleanup(self.people.stop)
+        self.addCleanup(self.people_in_text.stop)
+        self.addCleanup(self.person_role.stop)
 
     def post_json(self, path, body):
         body_bytes = json.dumps(body).encode("utf-8")

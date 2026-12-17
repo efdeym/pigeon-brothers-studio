@@ -1,5 +1,16 @@
 import type {
-  AiCheck, ChatBody, ChatResponse, Facets, Health, RecommendBody, RecommendResponse, Title,
+  AiCheck,
+  ChatBody,
+  ChatResponse,
+  Facets,
+  Health,
+  RecommendBody,
+  RecommendResponse,
+  Title,
+  ChatSummary,
+  ChatSession,
+  ChatSaveBody,
+  ChatRenameBody,
 } from "./types";
 
 export const API = import.meta.env.VITE_API_URL ?? "http://127.0.0.1:8000";
@@ -58,8 +69,57 @@ export const searchTitles = (text: string) =>
 export const aiCheck = (model?: string) => call<AiCheck>(`/api/ai-check${model ? `?model=${q(model)}` : ""}`);
 export const getImdb = (imdbId: string) =>
   call<{ rating: number | null; enabled: boolean }>(`/api/imdb?imdb_id=${q(imdbId)}`);
-export const getBuzz = (p: { title: string; year: number; lang: string; model?: string }) => {
-  const params = new URLSearchParams({ title: p.title, year: String(p.year), lang: p.lang });
+export const getBuzz = (p: { title: string; year: number; tmdb_id: number; lang: string; model?: string; people: string[] }) => {
+  const params = new URLSearchParams({
+    title: p.title,
+    year: String(p.year),
+    tmdb_id: String(p.tmdb_id),
+    lang: p.lang,
+  });
   if (p.model) params.set("model", p.model);
+  p.people.forEach((person) => params.append("people", person));
   return call<{ summary: string; sources: { title: string; href: string }[] }>(`/api/buzz?${params}`);
 };
+// ---- Chat history API ----
+
+export const getChats = () =>
+  call<ChatSummary[]>("/api/chats");
+
+
+export const getChat = (chatId: string) =>
+  call<ChatSession>(`/api/chats/${q(chatId)}`);
+
+
+export const saveChat = (
+  chatId: string,
+  body: ChatSaveBody
+) =>
+  call<ChatSession>(`/api/chats/${q(chatId)}`, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+
+
+export const renameChat = (
+  chatId: string,
+  body: ChatRenameBody
+) =>
+  call<ChatSession>(`/api/chats/${q(chatId)}`, {
+    method: "PATCH",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+
+
+export const deleteChat = (chatId: string) =>
+  call<{ ok: boolean; id: string }>(
+    `/api/chats/${q(chatId)}`,
+    {
+      method: "DELETE",
+    }
+  );

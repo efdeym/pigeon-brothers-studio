@@ -1,5 +1,8 @@
 import json
+import re
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from test_recommender_passes import rec
@@ -42,6 +45,157 @@ class WhyExplanationTests(unittest.TestCase):
             _, picks = rec.choose("a quiet family story", "", [item], "mock", "English", 1)
 
         self.assertEqual(rec.first_sentences(item["overview"]), picks[0]["synopsis"])
+
+    def test_turkish_overview_uses_tmdb_locale_then_caches_ollama_translation(self):
+        item = candidate()
+        item.update({
+            "id": "movie-123",
+            "tmdb_id": 123,
+            "overview": "Jane Doe visits The Quiet Summer with Alex Actor.",
+            "synopsis": "Jane Doe visits The Quiet Summer with Alex Actor.",
+        })
+        prompts = []
+
+        def translate(**kwargs):
+            prompt = kwargs["messages"][0]["content"]
+            prompts.append(prompt)
+            tokens = re.findall(r"ZXQNAME\d+QXZ", prompt)
+            return {
+                "message": {
+                    "content": " ".join(tokens) + " sıcak ve samimi bir hikâye anlatıyor."
+                }
+            }
+
+        with patch.object(rec, "_translations", {}), patch.object(
+            rec, "_store_translation", side_effect=lambda key, value: rec._translations.__setitem__(key, value)
+        ), patch.object(rec, "web_status", return_value="ok"), patch.object(
+            rec,
+            "tmdb_get",
+            return_value={"overview": ""},
+        ) as tmdb_get, patch.object(
+            rec._ollama_client, "chat", side_effect=translate, create=True
+        ):
+            first = rec.localize_picks([item], "Turkish", "mock")[0]
+            second = rec.localize_picks([item], "Turkish", "mock")[0]
+
+        tmdb_get.assert_called_once_with("/movie/123", language="tr-TR")
+        self.assertEqual(first["synopsis"], second["synopsis"])
+        self.assertIn("The Quiet Summer", first["synopsis"])
+        self.assertIn("Jane Doe", first["synopsis"])
+        self.assertIn("Alex Actor", first["synopsis"])
+        self.assertNotIn("The Quiet Summer", prompts[0])
+        self.assertNotIn("Jane Doe", prompts[0])
+        self.assertEqual(1, len(prompts))
+
+    def test_turkish_tmdb_overview_is_preferred_without_llm_translation(self):
+        item = candidate()
+        item.update({"tmdb_id": 456, "overview": "English fallback synopsis."})
+        with patch.object(rec, "_translations", {}), patch.object(
+            rec, "_store_translation", side_effect=lambda key, value: rec._translations.__setitem__(key, value)
+        ), patch.object(rec, "web_status", return_value="ok"), patch.object(
+            rec, "tmdb_get", return_value={"overview": "Türkçe TMDB özeti."}
+        ) as tmdb_get, patch.object(
+            rec._ollama_client, "chat", create=True
+        ) as ollama_chat:
+            localized = rec.localize_picks([item], "Turkish", "mock")[0]
+
+        self.assertEqual("Türkçe TMDB özeti.", localized["synopsis"])
+        tmdb_get.assert_called_once_with("/movie/456", language="tr-TR")
+        ollama_chat.assert_not_called()
+
+    def test_english_overview_does_not_read_turkish_translation_cache(self):
+        item = candidate()
+        item.update({"id": "movie-654", "overview": "English overview."})
+        with patch.object(
+            rec, "_translations", {"movie-654:tr-TR:overview": "Türkçe özet."}
+        ), patch.object(rec, "tmdb_get") as tmdb_get:
+            localized = rec.localize_picks([item], "English", "mock")[0]
+
+        self.assertIs(item, localized)
+        self.assertEqual("English overview.", localized["overview"])
+        tmdb_get.assert_not_called()
+
+    def test_english_review_request_does_not_read_turkish_buzz_cache(self):
+        cached_turkish = {"summary": "Türkçe yorum özeti.", "sources": []}
+        with patch.object(
+            rec,
+            "_translations",
+            {"321:tr-TR:buzz": cached_turkish},
+        ), patch.object(rec, "DDGS") as ddgs:
+            ddgs.return_value.text.return_value = []
+            result = rec.buzz(
+                "The Quiet Summer", 2020, "mock", "English", 321
+            )
+
+        self.assertEqual({"summary": "", "sources": []}, result)
+
+    def test_turkish_card_localizes_genres_and_country_but_preserves_names(self):
+        item = candidate()
+        item.update({
+            "tmdb_id": 321,
+            "countries": "US|TR",
+            "country_names": "United States|Turkey",
+        })
+        card = rec.card(item, 0, lang="Turkish")
+
+        self.assertEqual(["Komedi", "Dram"], card["genres"])
+        self.assertEqual(["ABD", "Türkiye"], card["countries"])
+        self.assertEqual("Jane Doe", card["director"])
+        self.assertEqual(["Alex Actor"], card["cast"])
+
+    def test_translation_cache_persists_by_film_and_language(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            rec, "TRANSLATION_CACHE_PATH", Path(directory) / "translations.json"
+        ), patch.object(rec, "_translations", None):
+            rec._store_translation("321:tr-TR:overview", "Türkçe özet.")
+            rec._translations = None
+
+            self.assertEqual(
+                "Türkçe özet.",
+                rec._translation_cache()["321:tr-TR:overview"],
+            )
+
+    def test_turkish_review_summary_and_sources_are_translated_and_cached(self):
+        item = candidate()
+        prompts = []
+
+        def summarize_or_translate(**kwargs):
+            prompt = kwargs["messages"][0]["content"]
+            prompts.append(prompt)
+            if prompt.startswith("Summarize"):
+                return {"message": {"content": "Critics praise The Quiet Summer and Jane Doe."}}
+            tokens = re.findall(r"ZXQNAME\d+QXZ", prompt)
+            return {"message": {"content": "Eleştirmenler övüyor. " + " ".join(tokens)}}
+
+        with patch.object(rec, "_translations", {}), patch.object(
+            rec, "_store_translation", side_effect=lambda key, value: rec._translations.__setitem__(key, value)
+        ), patch.object(
+            rec, "DDGS"
+        ) as ddgs, patch.object(
+            rec._ollama_client, "chat", side_effect=summarize_or_translate, create=True
+        ):
+            ddgs.return_value.text.return_value = [{
+                "title": "The Quiet Summer review by Jane Doe",
+                "body": "A warm and gentle film.",
+                "href": "https://example.test/review",
+            }]
+            first = rec.buzz(
+                item["title"], item["year"], "mock", "Turkish", 789, ["Jane Doe"]
+            )
+            second = rec.buzz(
+                item["title"], item["year"], "mock", "Turkish", 789, ["Jane Doe"]
+            )
+
+        self.assertEqual(first, second)
+        self.assertIn("Eleştirmenler", first["summary"])
+        self.assertIn("Jane Doe", first["summary"])
+        self.assertIn("Eleştirmenler", first["sources"][0]["title"])
+        self.assertIn("Jane Doe", first["sources"][0]["title"])
+        self.assertEqual("https://example.test/review", first["sources"][0]["href"])
+        ddgs.return_value.text.assert_called_once()
+        self.assertEqual(3, len(prompts))
+        self.assertNotIn("Jane Doe", prompts[1])
+        self.assertNotIn("Jane Doe", prompts[2])
 
     def test_hallucinated_cast_and_director_claims_are_not_accepted(self):
         item = candidate()

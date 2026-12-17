@@ -8,13 +8,16 @@ import SafeImage from "./SafeImage";
 interface Props {
   title: Title;
   saved: boolean;
+  disliked: boolean;
   busy: boolean;
   lang: string;
   model: string;
   onWatch: () => void;
   onSwap: () => void;
   onSeen: () => void;
+  onDislike: () => void;
 }
+
 
 interface Buzz {
   loading?: boolean;
@@ -23,7 +26,18 @@ interface Buzz {
   sources?: { title: string; href: string }[];
 }
 
-export default function PosterCard({ title: t, saved, busy, lang, model, onWatch, onSwap, onSeen }: Props) {
+  export default function PosterCard({
+    title: t,
+    saved,
+    disliked,
+    busy,
+    lang,
+    model,
+    onWatch,
+    onSwap,
+    onSeen,
+    onDislike,
+  }: Props) {
   const [imdb, setImdb] = useState<number | null>(t.imdb_rating);
   const [buzz, setBuzz] = useState<Buzz | null>(null);
 
@@ -36,17 +50,36 @@ export default function PosterCard({ title: t, saved, busy, lang, model, onWatch
   const loadBuzz = async () => {
     setBuzz({ loading: true });
     try {
-      const r = await getBuzz({ title: t.title, year: t.year, lang, model: model || undefined });
-      setBuzz({ summary: r.summary || "No opinions found.", sources: r.sources });
+      const r = await getBuzz({
+        title: t.title,
+        year: t.year,
+        tmdb_id: t.tmdb_id,
+        lang,
+        model: model || undefined,
+        people: [...t.director.split(", "), ...t.cast].filter(Boolean),
+      });
+      setBuzz({
+        summary: r.summary || (lang === "Turkish" ? "Yorum bulunamadı." : "No opinions found."),
+        sources: r.sources,
+      });
     } catch (e) {
-      setBuzz({ error: e instanceof Error ? e.message : String(e) });
+      console.error("Review summary request failed", e);
+      setBuzz({
+        error: lang === "Turkish"
+          ? "Yorumlar şu anda yüklenemedi."
+          : "Reviews could not be loaded right now.",
+      });
     }
   };
 
   const posterSrc = t.poster ? (t.poster.startsWith("/api/") ? API + t.poster : t.poster) : null;
   const srcs = [posterSrc, ASSETS.images.posters[(t.poster_slot - 1) % 3]].filter((s): s is string => Boolean(s));
   const hours = Math.floor(t.runtime / 60);
-  const runtime = t.runtime > 0 ? (hours ? `${hours}h ${t.runtime % 60}m` : `${t.runtime}m`) : null;
+  const runtime = t.runtime > 0
+    ? lang === "Turkish"
+      ? (hours ? `${hours} sa ${t.runtime % 60} dk` : `${t.runtime} dk`)
+      : (hours ? `${hours}h ${t.runtime % 60}m` : `${t.runtime}m`)
+    : null;
   const pill = "rounded-full border border-gold/50 px-2 py-0.5 font-mono text-[11px] text-gold";
   const link = "rounded-sm border border-gold/40 px-2 py-1 font-mono text-[11px] text-gold hover:bg-gold/10";
   const query = encodeURIComponent(`${t.title} ${t.year} film`);
@@ -77,20 +110,22 @@ export default function PosterCard({ title: t, saved, busy, lang, model, onWatch
         {imdb && <span className={pill}>★ {imdb.toFixed(1)} IMDb</span>}
         {runtime && <span className={pill}>{runtime}</span>}
         {t.cert && <span className={pill}>{t.cert}</span>}
-        {t.source === "web" && <span className={pill}>🌐 web</span>}
+        {t.source === "web" && <span className={pill}>🌐 {lang === "Turkish" ? "çevrimiçi" : "web"}</span>}
       </div>
       <p className="mt-1 font-mono text-xs text-cream/60">
         {[t.genres.slice(0, 3).join(" · "), t.countries.slice(0, 2).join(", ")].filter(Boolean).join(" | ")}
       </p>
       {(t.director || t.cast.length > 0) && (
         <p className="font-mono text-xs text-cream/50">
-          {t.director && `Dir. ${t.director}`}
+            {t.director && `${lang === "Turkish" ? "Yön." : "Dir."} ${t.director}`}
           {t.director && t.cast.length > 0 && " · "}
           {t.cast.slice(0, 3).join(", ")}
         </p>
       )}
       <div className="mt-3 rounded-sm border-l-4 border-amber bg-amber/10 p-2 text-sm">
-        <span className="font-display text-xs tracking-wider text-amber">WHY IT FITS YOU: </span>
+        <span className="font-display text-xs tracking-wider text-amber">
+          {lang === "Turkish" ? "SENİN İÇİN NEDEN UYGUN: " : "WHY IT FITS YOU: "}
+        </span>
         {t.why}
       </div>
       <p className="mt-2 text-xs text-cream/75">{t.synopsis}</p>
@@ -100,7 +135,9 @@ export default function PosterCard({ title: t, saved, busy, lang, model, onWatch
         <a className={link} href={imdbUrl} target="_blank" rel="noreferrer">IMDb</a>
         <a className={link} href={lbUrl} target="_blank" rel="noreferrer">Letterboxd</a>
         <button className={link} onClick={loadBuzz} disabled={buzz?.loading}>
-          💬 {buzz?.loading ? "Searching…" : "What do people say?"}
+          💬 {buzz?.loading
+            ? lang === "Turkish" ? "Yorumlar aranıyor…" : "Searching…"
+            : lang === "Turkish" ? "İzleyiciler ne diyor?" : "What do people say?"}
         </button>
       </div>
       {buzz && !buzz.loading && (
@@ -122,22 +159,57 @@ export default function PosterCard({ title: t, saved, busy, lang, model, onWatch
         </div>
       )}
 
-      <div className="mt-3 flex gap-2">
+            <div className="mt-3 grid grid-cols-2 gap-2">
         <button
           onClick={onWatch}
           disabled={busy}
-          className={`flex-1 rounded-sm border px-2 py-1.5 font-mono text-xs transition ${
-            saved ? "border-amber bg-amber text-black" : "border-gold/60 text-gold hover:bg-gold/10"
+          className={`rounded-sm border px-2 py-2 font-mono text-sm transition ${
+            saved
+              ? "border-amber bg-amber text-black"
+              : "border-gold/60 text-gold hover:bg-gold/10"
           }`}
         >
-          🍿 {saved ? "Saved" : "Watchlist"}
+          🍿 {saved
+            ? lang === "Turkish" ? "Kaydedildi" : "Saved"
+            : lang === "Turkish" ? "İzleme listesi" : "Watchlist"}
         </button>
-        <button onClick={onSwap} disabled={busy} className="flex-1 rounded-sm border border-gold/60 px-2 py-1.5 font-mono text-xs text-gold transition hover:bg-gold/10">
-          👎 Swap Title
+
+       <button
+  onClick={onSwap}
+  disabled={busy}
+  className="rounded-sm border border-gold/60 px-2 py-2 font-mono text-sm text-gold transition hover:bg-gold/10 disabled:cursor-wait disabled:opacity-60"
+>
+  {busy ? (
+    <span className="flex items-center justify-center gap-2">
+      <span className="h-3 w-3 animate-spin rounded-full border-2 border-gold border-t-transparent" />
+      {lang === "Turkish" ? "İşleniyor…" : "Processing..."}
+    </span>
+  ) : (
+    lang === "Turkish" ? "🔄 Filmi değiştir" : "🔄 Swap Title"
+  )}
+</button>
+        <button
+          onClick={onDislike}
+          disabled={busy || disliked}
+          aria-pressed={disliked}
+          className={`col-span-2 rounded-sm border px-2 py-2 font-mono text-sm transition ${
+            disliked
+              ? "border-red-500 bg-red-500/20 text-red-300"
+              : "border-gold/60 text-gold hover:border-red-400 hover:bg-red-500/10"
+          }`}
+        >
+          👎 {disliked
+            ? lang === "Turkish" ? "Beğenilmedi" : "Disliked"
+            : lang === "Turkish" ? "Beğenmedim" : "Dislike"}
         </button>
       </div>
-      <button onClick={onSeen} disabled={busy} className="mt-2 font-mono text-[11px] text-cream/50 underline hover:text-cream">
-        I've already seen this
+
+      <button
+        onClick={onSeen}
+        disabled={busy}
+        className="mt-2 font-mono text-sm text-cream/50 underline hover:text-cream"
+      >
+        {lang === "Turkish" ? "Bunu zaten izledim" : "I've already seen this"}
       </button>
     </motion.article>
   );

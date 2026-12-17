@@ -26,6 +26,7 @@ SOURCES = [
             "overview": "overview",
             "rating": "vote_average",
             "votes": "vote_count",
+            "popularity": "popularity",
             "runtime": "runtime",
             "language": "original_language",
             "countries": "production_countries",
@@ -40,7 +41,7 @@ SOURCES = [
         "map": {
             "tmdb_id": "id", "title": "title", "year": "release_date", "genres": "genres",
             "keywords": None, "overview": "overview", "rating": "vote_average",
-            "votes": "vote_count", "runtime": "runtime", "language": "original_language",
+            "votes": "vote_count", "popularity": None, "runtime": "runtime", "language": "original_language",
             "countries": "countries", "country_names": "country_names",
             "director": "director", "cast": "cast",
         },
@@ -48,7 +49,7 @@ SOURCES = [
 ]
 
 
-def to_names(value, key: str = "name", limit: int = 8) -> str:
+def to_names(value, key: str = "name", limit: int | None = 8) -> str:
     """JSON list of dicts, or 'A|B' / 'A, B' text -> 'A|B'."""
     if value is None or (isinstance(value, float) and pd.isna(value)):
         return ""
@@ -61,7 +62,8 @@ def to_names(value, key: str = "name", limit: int = 8) -> str:
         names = [i.get(key, "") if isinstance(i, dict) else str(i) for i in items]
     else:
         names = [p.strip() for p in re.split(r"[|,;]", text)]
-    return "|".join([n for n in names if n][:limit])
+    names = [name for name in names if name]
+    return "|".join(names if limit is None else names[:limit])
 
 
 def load_credits(filename: str) -> pd.DataFrame:
@@ -78,7 +80,7 @@ def load_credits(filename: str) -> pd.DataFrame:
         {
             "tmdb_id": pd.to_numeric(raw["movie_id"], errors="coerce").fillna(0).astype(int),
             "director": raw["crew"].map(director),
-            "cast": raw["cast"].map(lambda v: to_names(v, "name", 8)),
+            "cast": raw["cast"].map(lambda v: to_names(v, "name", None)),
         }
     )
     return out.drop_duplicates("tmdb_id")
@@ -91,10 +93,28 @@ def load_source(src: dict) -> pd.DataFrame:
     out = pd.DataFrame(index=raw.index)
     for ours, theirs in src["map"].items():
         out[ours] = raw[theirs] if theirs else ""
+    collection_ids, collection_names = [], []
+    for value in raw.get("belongs_to_collection", pd.Series("", index=raw.index)):
+        try:
+            collection = json.loads(value) if isinstance(value, str) else {}
+        except ValueError:
+            collection = {}
+        if isinstance(collection, dict):
+            collection_ids.append(collection.get("id") or 0)
+            collection_names.append(collection.get("name") or "")
+        else:
+            collection_ids.append(0)
+            collection_names.append("")
+    out["collection_id"] = pd.to_numeric(
+        pd.Series(collection_ids, index=raw.index), errors="coerce"
+    ).fillna(0).astype(int)
+    out["collection_name"] = pd.Series(
+        collection_names, index=raw.index
+    ).fillna("").astype(str)
     out["type"] = src["type"]
     out["tmdb_id"] = pd.to_numeric(out["tmdb_id"], errors="coerce").fillna(0).astype(int)
     out["year"] = pd.to_numeric(out["year"].astype(str).str.extract(r"(\d{4})")[0], errors="coerce")
-    for col in ("rating", "votes", "runtime"):
+    for col in ("rating", "votes", "popularity", "runtime"):
         out[col] = pd.to_numeric(out[col], errors="coerce").fillna(0)
     out["genres"] = out["genres"].map(to_names)
     out["keywords"] = out["keywords"].map(to_names)
@@ -118,6 +138,7 @@ def doc_text(r) -> str:
     return (
         f"search_document: {r.title} ({int(r.year)}). {r.type}. "
         f"Genres: {r.genres.replace('|', ', ')}. Keywords: {r.keywords.replace('|', ', ')}. "
+        f"Collection: {r.collection_name}. "
         f"Country: {r.country_names.replace('|', ', ')}. {r.overview} "
         f"Director: {r.director.replace('|', ', ')}. Cast: {r.cast.replace('|', ', ')}."
     )
@@ -177,8 +198,13 @@ def main() -> None:
                     "title": r.title,
                     "year": int(r.year),
                     "type": r.type,
+                    "collection_id": int(r.collection_id),
+                    "collection_name": r.collection_name,
                     "genres": r.genres,
+                    "keywords": r.keywords,
                     "rating": float(r.rating),
+                    "vote_count": int(r.votes),
+                    "popularity": float(r.popularity),
                     "runtime": int(r.runtime),
                     "director": r.director,
                     "cast": r.cast,
