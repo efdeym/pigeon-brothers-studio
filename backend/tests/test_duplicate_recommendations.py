@@ -107,7 +107,7 @@ class DuplicateRecommendationTests(unittest.TestCase):
         self.assertFalse(rec.same_movie(first, different))
 
     def test_search_excludes_persisted_same_movie_under_another_id(self):
-        import numpy as np
+        np = rec.np
 
         excluded = candidate("old-copy", tmdb_id=77)
         available = candidate("new-copy", tmdb_id=77)
@@ -135,9 +135,16 @@ class DuplicateRecommendationTests(unittest.TestCase):
     def test_local_and_web_candidates_with_same_tmdb_id_are_returned_once(self):
         local = candidate("local-copy", tmdb_id=77, score=0.9, source="local")
         web = candidate("web-copy", tmdb_id=77, score=0.8, source="web")
-        with patch.object(rec, "search", return_value=[local]), patch.object(
-            rec, "web_ranked", return_value=([web], "ok")
-        ):
+        fake_index = rec.Index(
+            ids=[local["id"]],
+            metas=[local],
+            overviews=[local["overview"]],
+            matrix=None,
+            pos={local["id"]: 0},
+        )
+        with patch.object(rec, "index", return_value=fake_index), patch.object(
+            rec, "search", return_value=[local]
+        ), patch.object(rec, "web_ranked", return_value=([web], "ok")):
             found, dropped, _, _ = rec.gather(
                 [0.0], {"country": "US"}, set(), set(), need=2, use_web=True, k=8
             )
@@ -202,7 +209,7 @@ class DuplicateRecommendationTests(unittest.TestCase):
         ), patch.object(
             rec,
             "card",
-            side_effect=lambda pick, _i, required_actor=None: {"id": pick["id"]},
+            side_effect=lambda pick, _i, required_actor=None, **_kwargs: {"id": pick["id"]},
         ):
             main.recommend(body)
 

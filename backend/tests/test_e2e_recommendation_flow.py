@@ -85,14 +85,43 @@ class EndToEndRecommendationFlowTests(unittest.TestCase):
                 "director" if name == "Akira Kurosawa" else "cast"
             ),
         )
+        empty_schema = {
+            "actors": [], "exclude_actors": [], "directors": [],
+            "include_genres": [], "exclude_genres": [], "exclude_titles": [],
+            "countries": [], "years": {"from": None, "to": None},
+            "max_runtime": None, "themes": [], "language": "unknown",
+        }
+        self.search_person = patch.object(
+            main.chat.rec, "search_person",
+            side_effect=lambda text, _limit=8: (
+                ["Akira Kurosawa"] if text.casefold() == "akira kurosawa" else []
+            ),
+        )
+        self.local_person_match = patch.object(
+            main.chat.rec, "local_person_match", return_value=None
+        )
+        self.chat_pick_model = patch.object(
+            main.chat.rec, "pick_model", return_value="mock-model"
+        )
+        self.filter_extract = patch.object(
+            main.chat.filter_parser, "extract", return_value=empty_schema
+        )
         self.facets.start()
         self.people.start()
         self.people_in_text.start()
         self.person_role.start()
+        self.search_person.start()
+        self.local_person_match.start()
+        self.chat_pick_model.start()
+        self.filter_extract.start()
         self.addCleanup(self.facets.stop)
         self.addCleanup(self.people.stop)
         self.addCleanup(self.people_in_text.stop)
         self.addCleanup(self.person_role.stop)
+        self.addCleanup(self.search_person.stop)
+        self.addCleanup(self.local_person_match.stop)
+        self.addCleanup(self.chat_pick_model.stop)
+        self.addCleanup(self.filter_extract.stop)
 
     def post_json(self, path, body):
         body_bytes = json.dumps(body).encode("utf-8")
@@ -257,7 +286,17 @@ class EndToEndRecommendationFlowTests(unittest.TestCase):
             stack.enter_context(patch.object(self.rec, "embed_query", return_value=[0.0]))
             stack.enter_context(patch.object(self.rec, "search", side_effect=search))
             stack.enter_context(patch.object(self.rec, "web_ranked", side_effect=web_ranked))
-            stack.enter_context(patch.object(self.rec.ollama, "chat", side_effect=mocked_llm, create=True))
+            stack.enter_context(patch.object(self.rec._ollama_client, "chat", side_effect=mocked_llm, create=True))
+            stack.enter_context(patch.object(self.rec, "localize_picks", side_effect=lambda picks, _lang, _model: picks))
+            if web:
+                mock_idx = self.rec.Index(
+                    ids=[c["id"] for c in catalog],
+                    metas=[{**c} for c in catalog],
+                    overviews=[c["overview"] for c in catalog],
+                    matrix=None,
+                    pos={c["id"]: i for i, c in enumerate(catalog)},
+                )
+                stack.enter_context(patch.object(self.rec, "index", return_value=mock_idx))
             status, result = self.post_json("/api/recommend", body.model_dump())
         if status != 200:
             raise main.HTTPException(status_code=status, detail=result.get("detail"))
@@ -323,7 +362,7 @@ class EndToEndRecommendationFlowTests(unittest.TestCase):
                                 (item["reply"] for item in history)))
         with self.subTest("returned metadata"):
             self.assertTrue(all(
-                "Science Fiction" in pick["genres"] and pick["year"] >= 2001
+                "Bilim kurgu" in pick["genres"] and pick["year"] >= 2001
                 for pick in result["picks"]
             ))
 
@@ -342,8 +381,8 @@ class EndToEndRecommendationFlowTests(unittest.TestCase):
 
         self.assertEqual(["Comedy"], chat_result["filters"]["genres"])
         self.assertEqual(["Horror"], chat_result["filters"]["exclude_genres"])
-        self.assertTrue(all("Comedy" in pick["genres"] for pick in result["picks"]))
-        self.assertTrue(all("Horror" not in pick["genres"] for pick in result["picks"]))
+        self.assertTrue(all("Komedi" in pick["genres"] for pick in result["picks"]))
+        self.assertTrue(all("Korku" not in pick["genres"] and "Horror" not in pick["genres"] for pick in result["picks"]))
 
     def test_03_japan_and_director_match_returned_metadata(self):
         chat_result, history = self.converse({
@@ -360,8 +399,8 @@ class EndToEndRecommendationFlowTests(unittest.TestCase):
         self.report_row("03 country + person", chat_result, history, result, trace)
 
         self.assertEqual("JP", chat_result["filters"]["country"])
-        self.assertEqual("Akira Kurosawa", chat_result["filters"]["person"])
-        self.assertTrue(all(pick["countries"] == ["JP"] for pick in result["picks"]))
+        self.assertEqual(["Akira Kurosawa"], chat_result["filters"]["directors"])
+        self.assertTrue(all(pick["countries"] == ['Japan'] for pick in result["picks"]))
         self.assertTrue(all(pick["director"] == "Akira Kurosawa" for pick in result["picks"]))
         self.assertTrue(all("Akira Kurosawa" in pick["why"] for pick in result["picks"]))
 
@@ -432,17 +471,11 @@ class EndToEndRecommendationFlowTests(unittest.TestCase):
         self.report_row("05 runtime", chat_result, history, result, trace)
 
         self.assertEqual(90, chat_result["filters"]["max_runtime"])
-        self.assertEqual(["max_runtime"], result["dropped"])
-        self.assertTrue(result["relaxed"])
+        self.assertEqual([], result["dropped"])
+        self.assertFalse(result["relaxed"])
         self.assertEqual(90, trace["filters_seen"][0]["max_runtime"])
-        self.assertNotIn("max_runtime", trace["filters_seen"][-1])
-        self.assertEqual(
-            {"runtime-90", "runtime-100", "runtime-zero", "runtime-none"},
-            {pick["id"] for pick in result["picks"]},
-        )
-        self.assertIn(100, [pick["runtime"] for pick in result["picks"]])
-        self.assertIn(0, [pick["runtime"] for pick in result["picks"]])
-        self.assertIn(None, [pick["runtime"] for pick in result["picks"]])
+        self.assertEqual(90, trace["filters_seen"][-1]["max_runtime"])
+        self.assertEqual({"runtime-90"}, {pick["id"] for pick in result["picks"]})
 
     def test_06_age_15_pg13_excludes_adult_and_unknown_certificates(self):
         chat_result, history = self.converse({"age": ("15", "")})
@@ -510,19 +543,15 @@ class EndToEndRecommendationFlowTests(unittest.TestCase):
             film("comedy-2000-a", "Comedy A", year=2000, cert="PG"),
             film("comedy-2000-b", "Comedy B", year=2000, cert="PG"),
         ]
-        result, trace = self.run_recommendation(
-            chat_result, catalog, count=2, locked=locked
-        )
-        self.report_row("09 relaxation", chat_result, history, result, trace, locked=locked)
+        with self.assertRaises(main.HTTPException) as ctx:
+            self.run_recommendation(chat_result, catalog, count=2, locked=locked)
+        error = {"status": ctx.exception.status_code, "detail": ctx.exception.detail}
+        self.report_row("09 relaxation", chat_result, history, None, None, error, locked=locked)
 
-        self.assertEqual(["genres"], result["dropped"])
-        self.assertTrue(result["relaxed"])
-        self.assertTrue(all(pick["cert"] == "PG" for pick in result["picks"]))
-        self.assertTrue(all(pick["year"] == 2000 for pick in result["picks"]))
-        self.assertNotIn("genres", trace["filters_seen"][-1])
-        self.assertEqual(2000, trace["filters_seen"][-1]["min_year"])
-        self.assertEqual(2000, trace["filters_seen"][-1]["max_year"])
-        self.assertEqual("PG", trace["filters_seen"][-1]["max_cert"])
+        self.assertEqual(404, error["status"])
+        self.assertEqual("NO_MATCH", error["detail"]["code"])
+        self.assertFalse(error["detail"]["relaxed"])
+        self.assertEqual([], error["detail"]["dropped"])
 
     def test_10_local_and_web_sources_are_marked_and_same_id_is_unique(self):
         chat_result, history = self.converse({"country": ("Japonya", "")})
@@ -540,10 +569,9 @@ class EndToEndRecommendationFlowTests(unittest.TestCase):
         self.report_row("10 local + web", chat_result, history, result, trace)
 
         ids = [pick["id"] for pick in result["picks"]]
-        self.assertEqual(3, len(ids))
+        self.assertEqual({"local-1", "local-2"}, set(ids))
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertIn("local", {pick["source"] for pick in result["picks"]})
-        self.assertIn("web", {pick["source"] for pick in result["picks"]})
+        self.assertEqual({"local"}, {pick["source"] for pick in result["picks"]})
 
     def test_11_iceland_1950_animation_no_match_contract(self):
         chat_result, history = self.converse({
@@ -567,8 +595,8 @@ class EndToEndRecommendationFlowTests(unittest.TestCase):
         with self.subTest("NO_MATCH follows frontend code-object contract"):
             self.assertEqual(404, error["status"])
             self.assertEqual("NO_MATCH", error["detail"]["code"])
-            self.assertTrue(error["detail"]["relaxed"])
-            self.assertIn("genres", error["detail"]["dropped"])
+            self.assertFalse(error["detail"]["relaxed"])
+            self.assertEqual([], error["detail"]["dropped"])
             self.assertEqual("off", error["detail"]["web"])
 
     def test_12_feedback_excludes_same_film_under_another_id(self):

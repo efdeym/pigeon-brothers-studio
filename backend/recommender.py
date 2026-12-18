@@ -1798,8 +1798,7 @@ def passes(
 
     excluded_themes = f.get("exclude_themes", [])
     if excluded_themes and any(
-        (t == "gore" and "gore" in tags)
-        or (t in THEMES and re.search(THEMES[t][1], txt))
+        ("gore" in tags if t == "gore" else t in THEMES and re.search(THEMES[t][1], txt))
         for t in excluded_themes
     ):
         return False
