@@ -1,8 +1,48 @@
-import ast
-import re
-import sys
-from pathlib import Path
+"""The interviewer: fixed bilingual questions and rule-based understanding.
+No LLM writes chat text, so nothing can come out as broken Turkish."""
 
+from __future__ import annotations
+
+import difflib
+import logging
+import filter_parser
+import logging
+import re
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+
+import recommender as rec
+from recommender import CERT_ORDER, norm_text
+
+logger = logging.getLogger(__name__)
+
+FLOWS = {
+    "normal": ["mood", "age", "genre", "person", "era", "country", "extra"],
+    "undecided": ["loved", "why", "mood", "age"],
+}
+
+Q = {  # (English, Turkish)
+    "mood": ("What mood are you in tonight?", "Bu akşam nasıl bir ruh halindesin?"),
+    "age": ("What age rating is OK?", "Hangi yaş sınırı uygun?"),
+    "genre": ('Any genre you love? You can also type what to avoid, like "no animation".',
+              'Sevdiğin bir tür var mı? Kaçınmak istediğini de yazabilirsin: "animasyon olmasın".'),
+    "person": ("Is there a director or actor you'd like? Type a name, or skip.",
+               "Sevdiğin bir yönetmen ya da oyuncu var mı? İsmini yaz ya da geç."),
+    "era": ("Which era? Pick one or type a range like 1995-2010.", "Hangi dönem? Seç ya da 1995-2010 gibi yaz."),
+    "country": ("Any country in mind?", "Aklında bir ülke var mı?"),
+    "extra": ("Anything else I should know? Tell me in your own words, or start the search.",
+              "Eklemek istediğin bir şey var mı? Kendi cümlelerinle yaz ya da aramayı başlat."),
+    "loved": ("Name a film you love and we'll start from there.", "Çok sevdiğin bir filmin adını yaz, oradan başlayalım."),
+    "why": ("What did you love about it?", "Onda en çok neyi sevdin?"),
+}
+SKIP = {
+    "extra": ("🎬 Start searching", "🎬 Aramaya başla"),
+    "loved": ("🤷 I can't think of one", "🤷 Aklıma gelmiyor"),
+    "_": ("⏭️ No preference", "⏭️ Fark etmez"),
+}
+READY = ("Perfect, let me dig through the film vault…", "Tamam, film arşivine bir bakayım…")
+NOT_UNDERSTOOD = ("Sorry, I didn't catch that.", "Tam anlayamadım.")
+CLARIFY = ("Tell me what to change, or pick one:", "Neyin değişmesini istersin? Yaz ya da seç:")
+GOT_IT = ("Got it: ", "Anladım: ")
 
 GENRE_TR = {
     "Comedy": "Komedi", "Drama": "Dram", "Thriller": "Gerilim", "Science Fiction": "Bilim kurgu",
@@ -34,3 +74,1810 @@ CHIPS = {
         ("Science Fiction", "🚀 Sci-Fi", "🚀 Bilim kurgu", "", {"genres": ["Science Fiction"]}),
         ("Action", "💥 Action", "💥 Aksiyon", "", {"genres": ["Action"]}),
         ("Romance", "💕 Romance", "💕 Romantik", "", {"genres": ["Romance"]}),
+        ("Horror", "👻 Horror", "👻 Korku", "", {"genres": ["Horror"]}),
+        ("Crime", "🕵️ Crime", "🕵️ Suç", "", {"genres": ["Crime"]}),
+    ],
+    "era": [
+        ("recent", "🆕 2010 and later", "🆕 2010 ve sonrası", "", {"min_year": 2010}),
+        ("2000s", "📀 2000s", "📀 2000'ler", "", {"min_year": 2000, "max_year": 2009}),
+        ("90s", "📼 1990s", "📼 90'lar", "", {"min_year": 1990, "max_year": 1999}),
+        ("classic", "🎞️ Classics (before 1990)", "🎞️ Klasikler (1990 öncesi)", "", {"max_year": 1989}),
+    ],
+    "country": [
+        ("TR", "🇹🇷 Turkey", "🇹🇷 Türkiye", "", {"country": "TR"}),
+        ("US", "🇺🇸 USA", "🇺🇸 ABD", "", {"country": "US"}),
+        ("FR", "🇫🇷 France", "🇫🇷 Fransa", "", {"country": "FR"}),
+        ("KR", "🇰🇷 South Korea", "🇰🇷 Güney Kore", "", {"country": "KR"}),
+        ("JP", "🇯🇵 Japan", "🇯🇵 Japonya", "", {"country": "JP"}),
+        ("GB", "🇬🇧 UK", "🇬🇧 İngiltere", "", {"country": "GB"}),
+    ],
+    "why": [
+        ("feel", "💗 The emotions", "💗 Duyguları", "it made me feel deeply, emotional", {}),
+        ("chars", "🧑‍🤝‍🧑 The characters", "🧑‍🤝‍🧑 Karakterleri", "memorable characters", {}),
+        ("atmo", "🌫️ The atmosphere", "🌫️ Atmosferi", "a strong atmosphere and mood", {}),
+        ("twist", "🌀 The twists", "🌀 Sürprizleri", "surprising twists and clever storytelling", {}),
+        ("humor", "😄 The humour", "😄 Mizahı", "witty humour", {}),
+        ("look", "🎨 The visuals", "🎨 Görselliği", "beautiful visuals and cinematography", {}),
+    ],
+    "refine": [
+        ("r_funny", "😂 Funnier", "😂 Daha komik", "funnier and lighter", {}),
+        ("r_romance", "💕 More romantic", "💕 Daha romantik", "a romantic love story", {}),
+        ("r_cry", "😢 More emotional", "😢 Daha duygusal", "more emotional and moving", {}),
+        ("r_dark", "🌑 Darker", "🌑 Daha karanlık", "darker, grittier, more serious", {}),
+        ("r_short", "⏱ Under 100 min", "⏱ 100 dk altı", "", {"max_runtime": 99}),
+        ("r_new", "🎬 More recent", "🎬 Daha yeni", "", {"min_year": 2010}),
+        ("r_rating", "⭐ Rating 7+", "⭐ 7 ve üzeri puan", "", {"min_rating": 7.0}),
+    ],
+}
+MOOD_ARCH = {
+    "laugh": "The Gleeful Night Owl", "cry": "The Tender Heart", "thrill": "The Edge-of-Seat Sleuth",
+    "romance": "The Hopeless Romantic", "adventure": "The Restless Explorer",
+    "mind": "The Puzzle Hunter", "cozy": "The Cozy Dreamer",
+}
+
+# Moods that imply a genre; dropped when that genre is explicitly excluded.
+MOOD_GENRES = {
+    "laugh": "Comedy",
+    "romance": "Romance",
+    "thrill": "Thriller",
+    "adventure": "Adventure",
+}
+
+# ---------- rule-based understanding (accent-free words) ----------
+NEG = {"olmasin", "olmayan", "olmadan", "olmaz", "degil", "istemiyorum", "istemem", "sevmem",
+       "sevmiyorum", "haric", "disinda", "no", "not", "without", "except", "avoid",
+       "dont", "doesnt", "isnt"}
+VIOLENCE_AVERSION = re.compile(
+    r"\b(?:not\s+(?:(?:too|very|overly|that)\s+)?(?:violent|violence|gore|gory|graphic|bloody)|"
+    r"not\s+too\s+much\s+violence|less\s+(?:violent|violence|gory|graphic|bloody))\b"
+)
+GENRE_WORDS = {
+    "comedy": "Comedy", "komedi": "Comedy", "drama": "Drama", "dram": "Drama", "thriller": "Thriller",
+    "gerilim": "Thriller", "bilim kurgu": "Science Fiction", "science fiction": "Science Fiction",
+    "scifi": "Science Fiction", "action": "Action", "aksiyon": "Action", "romance": "Romance",
+    "romantic": "Romance", "romantik": "Romance", "horror": "Horror", "korku": "Horror", "crime": "Crime",
+    "suc": "Crime",
+    "fantasy": "Fantasy", "fantastik": "Fantasy", "adventure": "Adventure", "macera": "Adventure",
+    "animation": "Animation", "animasyon": "Animation", "cizgi film": "Animation",
+    "documentary": "Documentary", "belgesel": "Documentary", "war": "War", "savas": "War",
+    "mystery": "Mystery", "gizem": "Mystery", "western": "Western", "musical": "Music", "muzikal": "Music",
+}
+# Explicit Turkish noun endings, normalized without accents. These stay
+# anchored to the entire token, so a stem inside an unrelated word is ignored.
+TURKISH_GENRE_SUFFIXES = {
+    "komedi": ("si", "leri", "ler", "sini", "sinde", "sinden", "sine", "nin", "ni", "ye", "de", "den"),
+    "korku": ("su", "sunu", "sunda", "sundan", "suna", "lari", "lar", "larin", "larini", "larinda",
+              "larindan", "ya", "da", "dan", "nun", "nu"),
+}
+MOODS = {
+    "laugh": r"\b(guldur\w*|komik|komedi|comedy|gulmek|funny|laugh\w*|hilarious|eglenceli)\b",
+    "cry": r"\b(agla\w*|duygusal|cry\w*|moving|touching|huzun\w*|sad|emotional|dokunakli)\b",
+    "thrill": r"\b(heyecan\w*|thrill\w*|tense|suspense\w*)\b",
+    "romance": r"\b(romantik|romance|romantic)\b",
+    "adventure": r"\b(macera\w*|adventure\w*|epic)\b",
+    "mind": r"\b(kafa\s*karist\w*|twist\w*|mind-?bending|puzzle\w*|zekice)\b",
+    "cozy": r"\b(rahat\w*|huzur\w*|cozy|feel-?good|comfort\w*|sicak)\b",
+}
+MOOD_TASTE = {k: next(c[3] for c in CHIPS["mood"] if c[0] == k) for k in MOODS}
+
+
+class StructuredFilterError(RuntimeError):
+    pass
+
+
+NUM_WORDS = {
+    "bir": 1, "iki": 2, "uc": 3, "dort": 4, "bes": 5, "alti": 6, "yedi": 7,
+    "sekiz": 8, "dokuz": 9, "on": 10, "onbir": 11, "oniki": 12, "onuc": 13,
+    "ondort": 14, "onbes": 15, "onalti": 16, "onyedi": 17, "onsekiz": 18,
+    "ondokuz": 19, "yirmi": 20, "ten": 10, "twelve": 12, "thirteen": 13,
+    "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
+}
+HINT = {"age": ("You can type your age, like 15, or pick an option.",
+                "Yaşını yazabilirsin (örneğin 15) ya da bir seçenek seç.")}
+
+
+def _age_from(n: str):
+    n = norm_text(n)
+    for m in re.finditer(r"\b(\d{1,3})\b", n):
+        age = int(m.group(1))
+        if 0 <= age <= 120:
+            return age
+    n = re.sub(r"(?<=\w)['’](?=\w)", "", n)
+
+    def number_words(tokens: list[str]):
+        if len(tokens) == 1 and tokens[0] in NUM_WORDS:
+            return NUM_WORDS[tokens[0]]
+        if len(tokens) == 2 and tokens[0] in ("on", "yirmi") and tokens[1] in NUM_WORDS:
+            unit = NUM_WORDS[tokens[1]]
+            if 1 <= unit <= 9:
+                return NUM_WORDS[tokens[0]] + unit
+        return None
+
+    context = re.search(r"\b(?:yas\w*|years?\s+old|yo)\b", n)
+    if context:
+        return number_words(re.findall(r"[a-z]+", n[:context.start()]))
+    tokens = re.findall(r"[a-z]+", n)
+    direct = number_words(tokens)
+    if direct is not None:
+        return direct
+    if re.fullmatch(r"(?:i\s+am|im|i\s+m)\s+[a-z]+", n):
+        return number_words(tokens[-1:])
+    return None
+
+
+def _age_mentioned(n: str):
+    """Extract ages from explicit age phrases or an unambiguous standalone value."""
+    n = norm_text(n).strip()
+    age_context = re.search(r"\b(?:yas\w*|years?\s+old|yo)\b", n)
+    if age_context:
+        return _age_from(n[:age_context.start()])
+
+    # A plus sign is a common age-rating shorthand and is safe outside the age slot.
+    plus = re.search(r"(?<!\w)(\d{1,2})\s*\+", n)
+    if plus:
+        age = int(plus.group(1))
+        return age if age <= 120 else None
+
+    # A bare number/number word can be an initial message, but bare Turkish "on"
+    # is ambiguous with English "on" and is only interpreted inside the age slot.
+    if re.fullmatch(r"\d{1,2}", n):
+        age = int(n)
+        return age if age <= 120 else None
+    if n in NUM_WORDS and n != "on":
+        return NUM_WORDS[n]
+    if re.fullmatch(r"(?:on|yirmi)\s+(?:bir|iki|uc|dort|bes|alti|yedi|sekiz|dokuz)", n):
+        return _age_from(n)
+    return None
+
+
+RATING_PATTERNS = (
+    r"\b(?:en\s+az|min(?:imum)?|at\s+least)\s+(?:(?:imdb|tmdb)\s+)?(?:puan\w*|ratings?|scores?)\s*(?:of\s*)?(?P<value>[+-]?\d+(?:[.,]\d+)?)\b",
+    r"\b(?:en\s+az|min(?:imum)?|at\s+least)\s+(?P<value>[+-]?\d+(?:[.,]\d+)?)\s*(?:puan\w*|ratings?|scores?)\b",
+    r"\b(?:(?:imdb|tmdb)\s+)?(?:puan\w*|ratings?|scores?)\s*(?:(?:en\s+az|at\s+least)\s*)?(?P<value>[+-]?\d+(?:[.,]\d+)?)\b",
+    r"(?<!\w)(?P<value>[+-]?\d+(?:[.,]\d+)?)\s*\+\s*(?:(?:imdb|tmdb)\s*)?(?:puan\w*|ratings?|scores?)\b",
+    r"(?<!\w)(?P<value>[+-]?\d+(?:[.,]\d+)?)\s*(?:(?:ve|and)\s+)?(?:uzeri|ustunde|above|over)\s*(?:(?:imdb|tmdb)\s*)?(?:puan\w*|ratings?|scores?)\b",
+)
+
+
+def _minimum_rating(n: str) -> tuple[float | None, bool]:
+    """Return (rating, was_rating_phrase); reject values outside the 0-10 scale."""
+    for pattern in RATING_PATTERNS:
+        match = re.search(pattern, n)
+        if not match:
+            continue
+        try:
+            value = float(match.group("value").replace(",", "."))
+        except ValueError:
+            return None, True
+        if not 0 <= value <= 10:
+            return None, True
+        return value, True
+    return None, False
+
+
+COUNTRY_WORDS = {
+    "turkiye": "TR", "turk": "TR", "turkey": "TR", "turkish": "TR",
+    "amerika": "US", "amerikan": "US", "american": "US",
+    "america": "US", "abd": "US", "usa": "US",
+    "united states": "US", "united states of america": "US",
+    "hollywood": "US",
+    "fransa": "FR", "france": "FR", "fransiz": "FR", "french": "FR",
+    "kore": "KR", "korea": "KR", "korean": "KR",
+    "japon": "JP", "japonya": "JP", "japan": "JP", "japanese": "JP",
+    "ingiltere": "GB", "england": "GB", "uk": "GB", "british": "GB",
+    "izlanda": "IS", "iceland": "IS",
+    "almanya": "DE", "germany": "DE", "german": "DE",
+    "italya": "IT", "italy": "IT", "italian": "IT",
+    "ispanya": "ES", "spain": "ES", "spanish": "ES",
+    "hindistan": "IN", "india": "IN", "indian": "IN", "bollywood": "IN",
+    "cinli": "CN", "china": "CN", "chinese": "CN",
+}
+
+
+def _genre_pattern(word: str) -> str:
+    """Regex for a genre word, with optional anchored Turkish noun endings."""
+    suffixes = TURKISH_GENRE_SUFFIXES.get(word, ())
+    suffix_pattern = f"(?:{'|'.join(re.escape(s) for s in suffixes)})?" if suffixes else ""
+    return rf"\b{re.escape(word)}{suffix_pattern}\b"
+
+
+_VIEWING_CONTEXT = re.compile(
+    r"\bwith\s+(?:(?:my|a|the)\s+)?(?:girlfriend|boyfriend|friends?|family)\b|"
+    r"\b(?:my|a)\s+(?:girlfriend|boyfriend|friends?|family)\b|"
+    r"\b(?:(?:kız|kiz)\s+)?arkadaş(?:ım|im)(?:(?:la|le|yla|yle)|\s+ile)?\b|"
+    r"\barkadaş(?:lar(?:ım|im)?(?:(?:la|le|yla|yle)|\s+ile)?|larla|larıyla|lariyla)\b|"
+    r"\b(?:ailemle|aileyle|ailece|aile\s+ile|sevgilimle)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_viewing_context(text: str) -> str:
+    return re.sub(r"\s+", " ", _VIEWING_CONTEXT.sub(" ", text)).strip()
+
+
+def _negative_phrases(text: str, people: list[str]) -> list[str]:
+    clauses = re.split(r"[,;.!?]|\b(?:ama|fakat|ancak|but|however)\b", norm_text(text))
+    markers = re.compile(
+        r"\b(do\s+not|does\s+not|is\s+not|don['’]?t|doesn['’]?t|isn['’]?t|"
+        r"dont|doesnt|isnt|without|except|exclude\w*|avoid\w*|not|no|"
+        r"olmasin|olmayan|olmadan|olmaz|bulunmasin|icermesin|istemiyorum|istemem|haric|disinda)\b"
+    )
+    prefix_markers = {
+        "do not", "does not", "is not", "don't", "dont", "doesn't", "doesnt",
+        "isn't", "isnt", "without", "except", "exclude", "excluding", "avoid",
+        "avoiding", "not", "no",
+    }
+    fillers = {
+        "a", "an", "the", "film", "films", "movie", "movies", "filmi", "filmleri",
+        "seri", "serisi", "serileri", "series", "franchise", "collection", "saga",
+        "dizisi", "dizileri", "want", "like", "please",
+        "olsun", "olmasin", "olmayan", "olmadan", "olmaz", "istemiyorum", "istemem",
+        "bulunmasin", "icermesin", "haric", "disinda", "without", "except",
+        "exclude", "excluding", "avoid", "avoiding", "not", "no", "feature",
+        "include", "starring", "star", "part", "of", "is", "isnt", "does",
+        "doesnt", "isn", "t", "and", "ve",
+        "anymore",
+        "do", "dont", "only", "for", "is", "are",
+    }
+    phrases = set()
+
+    for clause in clauses:
+        for person in people:
+            clause = re.sub(
+                rf"(?<![a-z0-9]){re.escape(norm_text(person))}(?![a-z0-9])",
+                " ",
+                clause,
+            )
+        for marker in markers.finditer(clause):
+            marker_text = marker.group().replace("’", "'")
+            if marker_text == "not" and re.match(
+                r"\s+(?:(?:too|very|overly|that)\s+(?:much\s+)?)?"
+                r"(?:violent|violence|gore|gory|graphic|bloody)\b",
+                clause[marker.end():],
+            ):
+                continue
+            if marker_text in prefix_markers:
+                phrase = clause[marker.end():]
+            else:
+                phrase = clause[:marker.start()]
+            for part in re.split(r"\b(?:or|veya)\b", phrase):
+                words = [
+                    word for word in re.findall(r"[a-z0-9]+", part)
+                    if word not in fillers
+                ]
+                name = " ".join(words).strip()
+                if name:
+                    phrases.add(name)
+
+    return sorted(phrases)
+
+
+def _person_is_excluded(text: str, person: str) -> bool:
+    normalized = norm_text(text)
+    name = norm_text(person)
+    matches = re.finditer(
+        rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", normalized
+    )
+    for match in matches:
+        before = normalized[max(0, match.start() - 100):match.start()]
+        before = re.split(
+            r"[,;.!?]|\b(?:ama|fakat|ancak|but|however)\b", before
+        )[-1]
+        excluded_before = re.search(
+            r"\b(?:without|except|exclude\w*|avoid\w*|no|not|doesn['’]?t|doesnt|"
+            r"does\s+not|do\s+not|don['’]?t|dont|isn['’]?t|isnt|is\s+not|"
+            r"istemiyorum|istemem|haric|disinda)\b"
+            r"(?:(?!\b(?:ama|but|however)\b).){0,80}$",
+            before,
+        )
+        after = normalized[match.end():match.end() + 40]
+        excluded_after = re.match(
+            r"\s*(?:(?:da|de)\s+)?"
+            r"(?:olmasin|olmayan|bulunmasin|icermesin|haric|disinda|istemiyorum|istemem)\b",
+            after,
+        )
+        if excluded_before or excluded_after:
+            return True
+    return False
+
+
+def _person_role_in_text(text: str, person: str) -> str:
+    normalized = norm_text(text)
+    name = norm_text(person)
+    match = re.search(
+        rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", normalized
+    )
+    if match:
+        before = normalized[max(0, match.start() - 45):match.start()]
+        after = normalized[match.end():match.end() + 45]
+        after = re.sub(r"^['’](?:s|in|nin|nun)\b", "", after).lstrip()
+        director_cue = r"\b(?:yonetmen\w*|yonet\w*|direct\w*|director)\b"
+        cast_cue = r"\b(?:oyna\w*|oynad\w*|oyuncu|rol\s+ald\w*|actor|actress|starring|cast)\b"
+        if re.search(director_cue, before) or re.match(r"\s+" + director_cue, after):
+            return "director"
+        if re.search(cast_cue, before) or re.match(r"\s+" + cast_cue, after):
+            return "cast"
+    return rec.person_role(person) or "cast"
+
+
+def _genres_for_negative_phrase(phrase: str, genre_names: list[str]) -> set[str]:
+    aliases = {
+        norm_text(alias): genre
+        for alias, genre in GENRE_WORDS.items()
+        if genre in genre_names
+    }
+    if phrase in aliases:
+        return {aliases[phrase]}
+    inflected = {
+        genre
+        for alias, genre in GENRE_WORDS.items()
+        if genre in genre_names and re.fullmatch(_genre_pattern(alias), phrase)
+    }
+    if inflected:
+        return inflected
+    matches = difflib.get_close_matches(phrase, list(aliases), n=1, cutoff=0.82)
+    if matches:
+        return {aliases[matches[0]]}
+
+    words = phrase.split()
+    word_genres = []
+    for word in words:
+        if word in aliases:
+            word_genres.append(aliases[word])
+            continue
+        word_match = difflib.get_close_matches(word, list(aliases), n=1, cutoff=0.82)
+        if not word_match:
+            return set()
+        word_genres.append(aliases[word_match[0]])
+    return set(word_genres)
+
+
+def _excluded_collections(
+    text: str, people: list[str], genre_names: list[str]
+) -> list[str]:
+    known_country_phrases = {norm_text(country) for country in COUNTRY_WORDS}
+    excluded = set()
+
+    for name in _negative_phrases(text, people):
+        if _genres_for_negative_phrase(name, genre_names):
+            continue
+        if name in known_country_phrases:
+            continue
+        if any(re.fullmatch(pattern, name) for pattern, _ in rec.THEMES.values()):
+            continue
+        excluded.add(name)
+
+    return sorted(excluded)
+
+
+def parse_text(text: str, genre_names: list[str]) -> dict:
+    n = norm_text(_strip_viewing_context(text))
+    tokens = re.findall(r"[\w+'-]+", n)
+    f: dict = {}
+    hits: set[str] = set()
+
+    inc, exc = set(), set()
+
+    # Separate clauses to prevent negation leaking into unrelated genre preferences.
+    clauses = re.split(r"[,;.!?]+|\b(?:ama|fakat|ancak|lakin|but|however)\b", n)
+
+    for clause in clauses:
+        clause_tokens = re.findall(r"[\w+'-]+", clause)
+        for word, genre in GENRE_WORDS.items():
+            if genre not in genre_names:
+                continue
+            for m in re.finditer(_genre_pattern(word), clause):
+                i = len(re.findall(r"[\w+'-]+", clause[: m.start()]))
+                window = clause_tokens[max(0, i - 2): i + len(word.split()) + 3]
+                (exc if NEG & set(window) else inc).add(genre)
+
+    # Handle explicit genre replacement in English and Turkish.
+    genre_replacement = re.search(r"\b(instead of|yerine)\b", n)
+    if genre_replacement:
+        left = n[:genre_replacement.start()]
+        right = n[genre_replacement.end():]
+        if genre_replacement.group(1) == "instead of":
+            preferred_text, replaced_text = left, right
+        else:
+            preferred_text, replaced_text = right, left
+
+        preferred_genres, replaced_genres = set(), set()
+        for word, genre in GENRE_WORDS.items():
+            if genre not in genre_names:
+                continue
+            pattern = _genre_pattern(word)
+            if re.search(pattern, preferred_text):
+                preferred_genres.add(genre)
+            if re.search(pattern, replaced_text):
+                replaced_genres.add(genre)
+
+        if preferred_genres and replaced_genres:
+            inc -= replaced_genres
+            inc |= preferred_genres
+            exc |= replaced_genres
+            exc -= preferred_genres
+
+    for phrase in _negative_phrases(n, []):
+        exc.update(_genres_for_negative_phrase(phrase, genre_names))
+
+    inc -= exc
+    if inc:
+        f["genres"] = sorted(inc)
+        if len(inc) >= 2 and not re.search(r"\b(veya|or)\b|ya\s+da", n):
+            f["genres_all"] = True
+    if exc:
+        f["exclude_genres"] = sorted(exc)
+
+    if re.search(
+        r"\b(art[\s-]?house|arthouse|sanat\s+filmi|sanat\s+sinemasi|nis|"
+        r"festival\s+(?:filmi|filmleri|odullu)|odullu\s+festival|entelektuel|auteur)\b",
+        n,
+    ):
+        f["arthouse"] = True
+
+    # Temalar CÜMLECİK bazında taranır; negasyon yan cümleciğe sızmaz
+    inc_themes, exc_themes = set(), set()
+    for clause in clauses:
+        clause_tokens = re.findall(r"[\w+'-]+", clause)
+        for key, (urx, _) in rec.THEMES.items():
+            for m in re.finditer(urx, clause):
+                i = len(re.findall(r"[\w+'-]+", clause[: m.start()]))
+                window = clause_tokens[max(0, i - 2): i + len(m.group(0).split()) + 3]
+                (exc_themes if NEG & set(window) else inc_themes).add(key)
+    violence_averse = bool(VIOLENCE_AVERSION.search(n))
+    if violence_averse:
+        exc_themes.add("gore")
+    inc_themes -= exc_themes
+    if inc_themes:
+        f["required_themes"] = sorted(inc_themes)
+    if exc_themes:
+        f["exclude_themes"] = sorted(exc_themes)
+
+    clear = set()
+    if re.search(r"\b(secmedim|istemedim|onemli degil|fark etmez|yanlis)\b", n):
+        if re.search(r"\bulke\w*|\bcountry\b", n):
+            clear.update({"country", "countries", "exclude_countries"})
+        if re.search(r"\b(donem\w*|yil\w*|era)\b", n):
+            clear |= {"min_year", "max_year"}
+
+    # Detect moods only from the preferred part of a replacement.
+    mood_source = n
+    mood_replacement = re.search(r"\b(instead of|yerine)\b", n)
+    if mood_replacement:
+        if mood_replacement.group(1) == "instead of":
+            mood_source = n[:mood_replacement.start()]
+        else:
+            mood_source = n[mood_replacement.end():]
+
+    moods = [k for k, rx in MOODS.items() if re.search(rx, mood_source)]
+    moods = [mid for mid in moods if MOOD_GENRES.get(mid) not in exc]
+
+    caps = []
+    age = _age_mentioned(n)
+    adult = bool(re.search(r"(18\s*\+|\+\s*18|\byetiskin|\badults?\b)", n))
+    if violence_averse:
+        caps.append("PG-13")
+    if age is not None and age < 17:
+        caps.append("PG-13" if age >= 12 else "PG")
+    if age is not None or adult:
+        hits.add("age")
+    if re.search(r"(13\s*\+|\+\s*13|pg-?13|\bteens?\b|\bgenc)", n):
+        caps.append("PG-13")
+    if re.search(
+        r"\b(family[-\s]+(friendly|films?|movies?)|aile\s+(filmi|filmleri|turu|temali)|"
+        r"cocuk\w*|kids?|children)\b",
+        n,
+    ):
+        caps.append("PG")
+    if caps:
+        f["max_cert"] = min(caps, key=CERT_ORDER.index)
+    if caps or adult:
+        hits.add("age")
+
+    dec = re.search(r"\b(?:(19|20))?(\d)0\s*'?\s*(?:s|lar|ler|larin|lerin|larda|lerde|lardan|lerden)\b", n)
+    if dec:
+        d = int(dec.group(2))
+        start = int(dec.group(1) or (20 if d < 3 else 19)) * 100 + d * 10
+        f["min_year"], f["max_year"] = start, start + 9
+    else:
+        years = sorted({int(y) for y in re.findall(r"\b(19\d\d|20\d\d)\b", n)})
+        if len(years) >= 2:
+            f["min_year"], f["max_year"] = years[0], years[-1]
+
+        elif len(years) == 1:
+            y = years[0]
+            inclusive_after = bool(re.search(
+                r"\b(?:ve\s+sonrasi|and\s+(?:later|after)|itibaren|since|from|beri|onward|onwards)\b", n
+            ))
+            exclusive_after = bool(re.search(r"\b(?:sonra|sonrasi|after)\b", n)) and not inclusive_after
+
+            if exclusive_after:
+                f["min_year"] = y + 1
+            elif inclusive_after:
+                f["min_year"] = y
+            elif re.search(r"\b(once|before)\b", n):
+                f["max_year"] = y - 1
+            elif re.search(r"\b(until|kadar)\b", n):
+                f["max_year"] = y
+            else:
+                f["min_year"] = f["max_year"] = y
+
+    if "min_year" not in f and "max_year" not in f:
+        if re.search(r"((?:cok\s+)?eski\s+(?:\w+\s+){0,2}(?:olmasin|degil)|not\s+(?:too\s+|that\s+)?old)", n):
+            f["min_year"] = 2000
+        elif re.search(r"\b(yeni|guncel|recent|modern|latest)\b", n):
+            f["min_year"] = 2010
+        elif re.search(r"\b(klasik|classics?|vintage|eski|older|old)\b", n):
+            f["max_year"] = 1990
+
+    # Detect maximum movie runtime preferences.
+    runtime_match = re.search(
+        r"\b(\d+(?:[.,]\d+)?)\s*"
+        r"(minutes?|mins?|min|dakika|dk|hours?|hrs?|saat|h)"
+        r"(?=\b|dan|den|tan|ten)",
+        n
+    )
+
+    if runtime_match:
+        value = Decimal(runtime_match.group(1).replace(",", "."))
+        unit = runtime_match.group(2)
+        minutes = value * 60 if unit in ("hour", "hours", "hr", "hrs", "saat", "h") else value
+
+        before = n[:runtime_match.start()]
+        after = n[runtime_match.end():]
+
+        strict = bool(
+            re.search(r"\b(?:under|less than|shorter than|below)\s*$", before)
+            or re.match(r"\s*'?\s*(?:dan|den|tan|ten)\s*(?:daha\s+)?(?:kisa|az)\b", after)
+        )
+
+        if strict:
+            limit = int(minutes.to_integral_value(rounding=ROUND_CEILING)) - 1
+        else:
+            limit = int(minutes.to_integral_value(rounding=ROUND_FLOOR))
+
+        if limit > 0:
+            f["max_runtime"] = limit
+
+    elif re.search(r"\b(kisa|short|shorter)\b", n):
+        f["max_runtime"] = 100
+
+    # Detect minimum movie rating preferences.
+    min_rating, rating_phrase = _minimum_rating(n)
+    invalid = []
+    unsupported = []
+    rating_source = None
+    if rating_phrase:
+        if re.search(r"\bimdb\b", n):
+            rating_source = "imdb"
+            unsupported.append("imdb_rating")
+            hits.add("extra")
+        elif min_rating is None:
+            invalid.append("min_rating")
+        else:
+            rating_source = "tmdb"
+            f["min_rating"] = min_rating
+
+    # Detect country preferences and explicit replacements.
+    words = set(tokens)
+    if re.search(r"(?<!\w)çin(?!\w)", text.casefold()):
+        f["country"] = "CN"
+    country_text = n
+
+    # English: American movies instead of Turkish movies.
+    replacement = re.search(r"\binstead of\b", country_text)
+    if replacement:
+        country_text = country_text[:replacement.start()].strip()
+
+    # Turkish: Türk filmleri yerine Amerikan filmleri.
+    replacement = re.search(r"\byerine\b", country_text)
+    if replacement:
+        country_text = country_text[replacement.end():].strip()
+
+    country_matches = []
+    for word, code in COUNTRY_WORDS.items():
+        for match in re.finditer(rf"\b{re.escape(word)}\b", country_text):
+            before = country_text[:match.start()]
+            after = country_text[match.end():]
+
+            if (re.search(r"\b(?:language|spoken|speaking)\s+(?:in\s+)?$|\b(?:dil\w*|konus\w*)\s*$", before)
+                    or re.match(r"\s*[- ]*(?:language|spoken|speaking)\b|\s*(?:dil\w*|konus\w*)\b", after)):
+                continue
+            if (word in {"turkish", "french", "korean", "japanese", "british", "american",
+                         "german", "italian", "spanish", "indian", "chinese"}
+                    and re.search(r"\bin\s*$", before)
+                    and re.match(r"\s*(?:film|films|movie|movies)\b", after)):
+                continue
+
+            rejected_before = re.search(
+                r"\b(?:no|not|without|except|avoid|exclude|don'?t\s+want|do\s+not\s+want)\s*$",
+                before,
+            )
+            rejected_after = re.match(
+                r"\s*(?:(?:filmler?\w*|movies?|films?)\s*)?"
+                r"(?:olmasin|istemiyorum|degil|haric|disinda)\b",
+                after,
+            )
+            if rejected_before or rejected_after:
+                f.setdefault("exclude_countries", []).append(code)
+                continue
+
+            country_matches.append((match.start(), code))
+
+    if country_matches:
+        country_matches.sort(key=lambda item: item[0])
+        f["country"] = country_matches[-1][1]
+    if "exclude_countries" in f:
+        f["exclude_countries"] = sorted(set(f["exclude_countries"]))
+
+    mentioned_people = rec.people_in_text(text)
+    excluded_people = [
+        person for person in mentioned_people if _person_is_excluded(text, person)
+    ]
+    included_people = [
+        person for person in mentioned_people if person not in excluded_people
+    ]
+    if excluded_people:
+        f["exclude_persons"] = excluded_people
+    excluded_collections = _excluded_collections(text, mentioned_people, genre_names)
+    if excluded_collections:
+        f["exclude_collections"] = excluded_collections
+    cast_people, directors = [], []
+    for person in included_people:
+        role = _person_role_in_text(text, person)
+        if role == "director":
+            directors.append(person)
+        else:
+            cast_people.append(person)
+    if len(cast_people) > 1:
+        f["persons"] = cast_people
+        f["persons_all"] = not bool(re.search(r"\b(veya|or)\b", n))
+        f["person_role"] = "cast"
+    elif cast_people:
+        f["person"] = cast_people[0]
+        f["person_role"] = "cast"
+    if directors:
+        f["directors"] = directors
+
+    key_slot = {"max_cert": "age", "genres": "genre", "exclude_genres": "genre", "arthouse": "extra",
+                "max_runtime": "extra", "min_year": "era",
+                "max_year": "era", "country": "country", "exclude_countries": "country", "min_rating": "extra",
+                "required_themes": "extra", "person": "person", "persons": "person",
+                "exclude_persons": "person", "exclude_collections": "extra"}
+    hits |= {key_slot[k] for k in f if k in key_slot}
+    if moods:
+        hits.add("mood")
+    return {"filters": f, "moods": moods, "hits": hits, "clear": clear, "invalid": invalid,
+            "unsupported": unsupported, "rating_source": rating_source}
+
+
+def _structured_filters(data: dict) -> dict:
+    filters = {}
+    if data["actors"]:
+        filters["persons"] = data["actors"]
+        filters["persons_all"] = True
+        filters["person_role"] = "cast"
+    if data["directors"]:
+        filters["directors"] = data["directors"]
+    if data.get("exclude_actors"):
+        filters["exclude_persons"] = data["exclude_actors"]
+
+    if data["include_genres"]:
+        filters["genres"] = data["include_genres"]
+        if len(data["include_genres"]) > 1:
+            filters["genres_all"] = True
+    if data["exclude_genres"]:
+        filters["exclude_genres"] = data["exclude_genres"]
+
+    included_countries = [code for code in data["countries"] if not code.startswith("!")]
+    excluded_countries = [code[1:] for code in data["countries"] if code.startswith("!")]
+    if len(included_countries) == 1:
+        filters["country"] = included_countries[0]
+    elif included_countries:
+        filters["countries"] = included_countries
+    if excluded_countries:
+        filters["exclude_countries"] = excluded_countries
+
+    if data["years"]["from"] is not None:
+        filters["min_year"] = data["years"]["from"]
+    if data["years"]["to"] is not None:
+        filters["max_year"] = data["years"]["to"]
+    if data["max_runtime"] is not None:
+        filters["max_runtime"] = data["max_runtime"]
+    if data["exclude_titles"]:
+        filters["exclude_collections"] = data["exclude_titles"]
+
+    required_themes = []
+    excluded_themes = []
+    for theme in data["themes"]:
+        if theme == "arthouse":
+            filters["arthouse"] = True
+        elif theme.startswith("!"):
+            excluded_themes.append(theme[1:])
+        else:
+            required_themes.append(theme)
+    if required_themes:
+        filters["required_themes"] = required_themes
+    if excluded_themes:
+        filters["exclude_themes"] = excluded_themes
+    return filters
+
+
+def parse_user_message(
+    text: str,
+    genre_names: list[str],
+    state: dict,
+    model: str | None = None,
+    strict: bool = False,
+) -> dict:
+    """Extract one message with the fixed LLM schema, then map it to chat filters."""
+    fallback = parse_text(text, genre_names)
+    chosen_model = model or rec.pick_model()
+    if not chosen_model:
+        if strict:
+            raise StructuredFilterError("Structured filter extraction requires a chat model")
+        logger.warning("Structured filter extraction unavailable; using rule parser")
+        fallback["language"] = "unknown"
+        return fallback
+
+    try:
+        structured = filter_parser.extract(
+            text,
+            chosen_model,
+            {"slot": state.get("slot", ""), "filters": state.get("filters", {})},
+        )
+    except (ValueError, KeyError, TypeError) as err:
+        logger.exception("Structured filter extraction failed; using rule parser")
+        if strict:
+            raise StructuredFilterError("Structured filter extraction failed") from err
+        fallback["language"] = "unknown"
+        return fallback
+    except Exception as err:
+        logger.exception("Structured filter model request failed; using rule parser")
+        if strict:
+            raise StructuredFilterError("Structured filter model request failed") from err
+        fallback["language"] = "unknown"
+        return fallback
+
+    filters = _structured_filters(structured)
+    if "persons" in filters:
+        filters["persons_all"] = not bool(
+            re.search(r"\b(?:or|veya)\b|\bya\s+da\b", norm_text(text))
+        )
+    rule_filters = fallback["filters"]
+
+    # Preserve the structured parse; rules supplement explicit polarity and known aliases.
+    included_genres = set(filters.get("genres", [])) | set(rule_filters.get("genres", []))
+    excluded_genres = set(filters.get("exclude_genres", [])) | set(
+        rule_filters.get("exclude_genres", [])
+    )
+    included_genres -= excluded_genres
+    if included_genres:
+        filters["genres"] = sorted(included_genres)
+    else:
+        filters.pop("genres", None)
+    if excluded_genres:
+        filters["exclude_genres"] = sorted(excluded_genres)
+    else:
+        filters.pop("exclude_genres", None)
+    if "genres_all" in rule_filters:
+        filters["genres_all"] = rule_filters["genres_all"]
+    elif len(filters.get("genres", [])) > 1 and re.search(
+        r"\b(?:veya|or)\b|\bya\s+da\b", norm_text(text)
+    ):
+        filters["genres_all"] = False
+    elif len(filters.get("genres", [])) < 2:
+        filters.pop("genres_all", None)
+
+    # Supplement fields outside the public extraction schema using their established parsers.
+    for key in (
+        "max_cert", "min_rating", "arthouse", "exclude_themes",
+        "min_year", "max_year", "max_runtime",
+    ):
+        if key in rule_filters and key not in filters:
+            filters[key] = rule_filters[key]
+    if "exclude_collections" in rule_filters:
+        filters["exclude_collections"] = sorted(set(
+            filters.get("exclude_collections", [])
+        ) | set(rule_filters["exclude_collections"]))
+    if "exclude_persons" in rule_filters:
+        filters["exclude_persons"] = sorted(set(
+            filters.get("exclude_persons", [])
+        ) | set(rule_filters["exclude_persons"]))
+
+    # Explicit lexical country detection wins over a model's uncertain guess.
+    if any(key in rule_filters for key in ("country", "countries", "exclude_countries")):
+        for key in ("country", "countries", "exclude_countries"):
+            filters.pop(key, None)
+            if key in rule_filters:
+                filters[key] = rule_filters[key]
+
+    for key in ("required_themes", "exclude_themes"):
+        if key in rule_filters:
+            filters[key] = sorted(set(filters.get(key, [])) | set(rule_filters[key]))
+
+    if fallback["moods"]:
+        moods = fallback["moods"]
+    else:
+        moods = []
+    hits = set(fallback["hits"])
+    for key, slot in (
+        ("max_cert", "age"), ("genres", "genre"), ("exclude_genres", "genre"),
+        ("persons", "person"), ("directors", "person"), ("person", "person"),
+        ("exclude_persons", "person"),
+        ("country", "country"), ("countries", "country"),
+        ("exclude_countries", "country"), ("required_themes", "extra"),
+        ("exclude_themes", "extra"), ("exclude_collections", "extra"),
+        ("arthouse", "extra"), ("max_runtime", "extra"), ("min_year", "era"),
+        ("max_year", "era"),
+    ):
+        if key in filters:
+            hits.add(slot)
+    return {
+        **fallback,
+        "filters": filters,
+        "moods": moods,
+        "hits": hits,
+        "language": structured["language"],
+        "structured": structured,
+    }
+
+
+def merge(base: dict, new: dict) -> dict:
+    out = dict(base)
+    new = dict(new)
+    if "persons" in new and out.get("person_role") == "cast" and out.get("person"):
+        out["persons"] = list(dict.fromkeys(
+            out.get("persons", []) + [out.pop("person")]
+        ))
+        out.pop("person_role", None)
+    if "directors" in new and out.get("person_role") == "director" and out.get("person"):
+        out["directors"] = list(dict.fromkeys(
+            out.get("directors", []) + [out.pop("person")]
+        ))
+        out.pop("person_role", None)
+    if new.get("person") and new.get("person_role") == "cast" and out.get("persons"):
+        new["persons"] = list(dict.fromkeys(new.get("persons", []) + [new.pop("person")]))
+        new.pop("person_role", None)
+    if new.get("person") and new.get("person_role") == "director" and out.get("directors"):
+        new["directors"] = list(dict.fromkeys(new.get("directors", []) + [new.pop("person")]))
+        new.pop("person_role", None)
+    if "country" in new:
+        out.pop("countries", None)
+    elif "countries" in new:
+        out.pop("country", None)
+
+    for k, v in new.items():
+        if k == "required_themes":
+            out[k] = sorted(set(v))
+        elif k in (
+            "genres", "exclude_genres", "exclude_themes", "exclude_collections",
+            "exclude_countries", "exclude_persons", "persons", "directors",
+        ):
+            out[k] = sorted(set(out.get(k, [])) | set(v))
+        elif k == "persons_all" and out.get("persons"):
+            out[k] = out.get(k, True)
+        else:
+            out[k] = v
+
+    required_themes = set(out.get("required_themes", []))
+    excluded_themes = set(out.get("exclude_themes", []))
+    required_themes -= set(new.get("exclude_themes", []))
+    excluded_themes -= set(new.get("required_themes", []))
+    if required_themes:
+        out["required_themes"] = sorted(required_themes)
+    else:
+        out.pop("required_themes", None)
+    if excluded_themes:
+        out["exclude_themes"] = sorted(excluded_themes)
+    else:
+        out.pop("exclude_themes", None)
+
+    excluded_countries = set(out.get("exclude_countries", []))
+    if "country" in new:
+        excluded_countries.discard(new["country"])
+    if "exclude_countries" in new and out.get("country") in new["exclude_countries"]:
+        out.pop("country", None)
+    if excluded_countries:
+        out["exclude_countries"] = sorted(excluded_countries)
+    else:
+        out.pop("exclude_countries", None)
+
+    # Resolve conflicting year filters.
+    min_year = out.get("min_year")
+    max_year = out.get("max_year")
+
+    if min_year is not None and max_year is not None and min_year > max_year:
+        if "min_year" in new and "max_year" not in new:
+            out.pop("max_year", None)
+        elif "max_year" in new and "min_year" not in new:
+            out.pop("min_year", None)
+
+    # Resolve genre conflicts using the latest preference.
+    included = set(out.get("genres", []))
+    excluded = set(out.get("exclude_genres", []))
+
+    new_included = set(new.get("genres", []))
+    new_excluded = set(new.get("exclude_genres", []))
+
+    excluded -= new_included
+    excluded |= new_excluded
+    included -= excluded
+
+    if included:
+        out["genres"] = sorted(included)
+    else:
+        out.pop("genres", None)
+
+    if excluded:
+        out["exclude_genres"] = sorted(excluded)
+    else:
+        out.pop("exclude_genres", None)
+
+    return out
+
+
+def _g(names: list[str], tr: bool) -> str:
+    return ", ".join(GENRE_TR.get(x, x) if tr else x for x in names)
+
+
+def describe(new: dict, old: dict, tr: bool, unsupported=None, rating_source=None) -> str:
+    parts = []
+
+    def ch(k):
+        return new.get(k) and new.get(k) != old.get(k)
+
+    if ch("max_cert"):
+        parts.append(f"yaş sınırı en fazla {new['max_cert']}" if tr else f"age rating up to {new['max_cert']}")
+    if ch("genres"):
+        sep = " + " if new.get("genres_all") else ", "
+        names = sep.join((GENRE_TR.get(x, x) if tr else x) for x in new["genres"])
+        parts.append(("tür: " if tr else "genre: ") + names)
+    if ch("exclude_genres"):
+        parts.append(f"{_g(new['exclude_genres'], tr)} olmasın" if tr else f"no {_g(new['exclude_genres'], tr)}")
+    if ch("exclude_themes"):
+        labels = {
+            "gore": "şiddet/kanlı sahneler" if tr else "violence/gore",
+        }
+        names = ", ".join(
+            labels.get(theme, theme) for theme in new["exclude_themes"]
+        )
+        parts.append(f"şunlar olmasın: {names}" if tr else f"no: {names}")
+    if ch("exclude_collections"):
+        names = ", ".join(new["exclude_collections"])
+        parts.append(f"şu seriler olmasın: {names}" if tr else f"exclude the {names} series")
+    if ch("arthouse"):
+        parts.append(
+            "niş sanat sineması (puanı en az 7, 50–5000 oy, popülerlik en fazla 50; aile/ana akım hariç)"
+            if tr else
+            "arthouse (rating ≥7, 50–5000 votes, popularity ≤50; no family or mainstream films)"
+        )
+    if ch("required_themes"):
+        names = {
+            "yilbasi": "yılbaşı / Noel",
+            "halloween": "Cadılar Bayramı",
+            "gore": "şiddet/kanlı sahneler",
+            "superkahraman": "süperkahraman",
+        } if tr else {
+            "yilbasi": "Christmas / New Year's",
+            "halloween": "Halloween",
+            "gore": "violence/gore",
+            "superkahraman": "superhero",
+        }
+        themes = ", ".join(names.get(theme, theme) for theme in new["required_themes"])
+        parts.append(f"{themes} teması olsun" if tr else f"theme: {themes}")
+    if ch("min_year") or ch("max_year"):
+        a, b = new.get("min_year"), new.get("max_year")
+        if a and b:
+            parts.append(f"{a}-{b}")
+        elif a:
+            parts.append(f"{a} ve sonrası" if tr else f"from {a}")
+        else:
+            parts.append(f"{b} öncesi" if tr else f"until {b}")
+    if ch("max_runtime"):
+        parts.append(f"en fazla {new['max_runtime']} dk" if tr else f"up to {new['max_runtime']} min")
+    if ch("min_rating") and rating_source != "tmdb":
+        parts.append(f"minimum puan {new['min_rating']}" if tr else f"minimum rating {new['min_rating']}")
+    if rating_source == "tmdb" and new.get("min_rating") is not None:
+        value = new["min_rating"]
+        parts.append(f"TMDB puanı en az {value}" if tr else f"minimum TMDB rating {value}")
+    if "imdb_rating" in (unsupported or []):
+        parts.append(
+            "IMDb puanına göre filtreleme desteklenmiyor; mevcut minimum puan filtresi TMDB puanını kullanıyor"
+            if tr else "IMDb rating filtering is not supported; the available minimum rating filter uses TMDB ratings"
+        )
+    if ch("country") or ch("countries"):
+        selected = new.get("countries") or [new["country"]]
+        names = ", ".join(rec.country_name(country, tr) for country in selected)
+        parts.append(("ülke: " if tr else "country: ") + names)
+    if ch("exclude_countries"):
+        names = ", ".join(rec.country_name(country, tr) for country in new["exclude_countries"])
+        parts.append(f"{names} filmleri olmasın" if tr else f"exclude films from {names}")
+    if ch("persons"):
+        names = (" ve " if tr and new.get("persons_all", True) else
+                 " veya " if tr else " and " if new.get("persons_all", True) else " or ")
+        parts.append(("oyuncular: " if tr else "actors: ") + names.join(new["persons"]))
+    elif ch("person"):
+        parts.append(f"{new['person']} ile" if tr else f"with {new['person']}")
+    if ch("exclude_persons"):
+        names = ", ".join(new["exclude_persons"])
+        parts.append(f"{names} olmasın" if tr else f"without {names}")
+    if ch("directors"):
+        names = ", ".join(new["directors"])
+        parts.append(("yönetmenler: " if tr else "directors: ") + names)
+    return (GOT_IT[1 if tr else 0] + ", ".join(parts) + ".") if parts else ""
+
+
+def conflict_note(filters: dict, tr: bool) -> str:
+    genres = {genre.lower() for genre in filters.get("genres", [])}
+    expected = {
+        rec.THEME_GENRE[theme]
+        for theme in filters.get("required_themes", [])
+        if theme in rec.THEME_GENRE
+    }
+    conflicts = sorted(genre for genre in expected if genre.lower() not in genres)
+    if not genres or not conflicts:
+        return ""
+    names = _g(conflicts, tr)
+    return (
+        f"Bu temayla genellikle {names} türü ilişkilidir."
+        if tr else f"This theme is commonly associated with {names}."
+    )
+
+
+# ---------- conversation state ----------
+def new_state(flow: str) -> dict:
+    return {"flow": flow, "slot": "", "asked": [], "filters": {}, "moods": [], "said": [],
+            "archetype": "", "seen": [], "skipped": [], "loved_matched": False,
+            "unsupported": [], "rating_source": None, "intent_checked": False}
+
+
+def _ensure_state(state: dict, flow: str) -> dict:
+    if not isinstance(state, dict):
+        return new_state(flow)
+    for key, default in new_state(flow).items():
+        if key not in state or not isinstance(state[key], type(default)):
+            state[key] = default.copy() if isinstance(default, (dict, list)) else default
+    return state
+
+
+def ui_slots(ui: dict) -> set[str]:
+    s = set()
+    if ui.get("max_cert"):
+        s.add("age")
+    if ui.get("genres") or ui.get("exclude_genres"):
+        s.add("genre")
+    if ui.get("min_year") or ui.get("max_year"):
+        s.add("era")
+    if ui.get("country") or ui.get("countries") or ui.get("exclude_countries"):
+        s.add("country")
+    if ui.get("person") or ui.get("persons") or ui.get("directors"):
+        s.add("person")
+    if ui.get("exclude_persons"):
+        s.add("person")
+    if (ui.get("min_rating") or ui.get("max_runtime")
+            or ui.get("exclude_themes") or ui.get("required_themes")
+            or ui.get("exclude_collections")):
+        s.add("extra")
+    return s
+
+
+def chips_for(slot: str, tr: bool) -> list[dict]:
+    out = [{"id": c[0], "label": c[2] if tr else c[1]} for c in CHIPS.get(slot, [])]
+    s = SKIP.get(slot, SKIP["_"])
+    return out + [{"id": "skip", "label": s[1] if tr else s[0]}]
+
+
+def _person_request(text: str) -> tuple[str, str | None] | None:
+    n = norm_text(text).strip()
+    patterns = [
+        (r"(?P<name>.+?)\s+(?:oyna\w*|oynad\w*|rol\s+ald\w*)(?:\s+filmler\w*)?", "cast"),
+        (r"(?P<name>.+?)\s+(?:yonettigi|directed)(?:\s+filmler\w*)?", "director"),
+        (r"(?:movies?|films?)\s+(?:starring|with)\s+(?P<name>.+)$", "cast"),
+        (r"(?P<name>.+?)['’](?:s|in|nin|nun)\s+filmleri?\b", None),
+        (r"(?P<name>.+?)\s+filmleri?\s*[.!?]*$", None),
+        (r"(?P<name>.+?)(?:['’]s)?\s+(?:movies?|films?)\s*$", None),
+    ]
+    match = next(
+        ((found, role) for pattern, role in patterns
+         if (found := re.search(pattern, n))),
+        None,
+    )
+    if not match:
+        return None
+
+    name, role = match[0].group("name"), match[1]
+    name = name.rsplit(",", 1)[-1]
+    name = re.sub(r"['’](?:s|in|nin|nun)$", "", name)
+    name = re.sub(
+        r"^(?:(?:bana|ben|i\s+want(?:\s+to\s+(?:see|watch))?|"
+        r"(?:can\s+you\s+)?(?:recommend|suggest|find)(?:\s+me)?|"
+        r"im\s+looking\s+for|looking\s+for|show\s+me|find|please|"
+        r"actor|actress|oyuncu)\s+)+",
+        "",
+        name,
+    ).strip(" \t\r\n'’.,!?")
+    for word in sorted(GENRE_WORDS, key=len, reverse=True):
+        name = re.sub(_genre_pattern(word), " ", name)
+    for word in COUNTRY_WORDS:
+        name = re.sub(rf"\b{re.escape(word)}\b", " ", name)
+    name = re.sub(r"^(?:(?:and|ve|with|ile|starring|featuring)\s+)+", "", name)
+    name = re.sub(r"\s+", " ", name).strip()
+    if role is None:
+        words = name.split()
+        if (
+            len(words) < 2
+            or len(words) > 4
+            or any(word.isdigit() or word in {
+                "after", "before", "cikan", "from", "sonra", "once",
+                "yil", "yildan", "yilindan",
+            } for word in words)
+        ):
+            return None
+    return (name, role) if name else None
+
+
+def _resolve_person(query: str) -> tuple[str | None, str | None]:
+    candidates = rec.search_person(query, 8)
+    normalized_query = norm_text(query).strip()
+    exact = next((name for name in candidates if norm_text(name) == normalized_query), None)
+    if exact:
+        return exact, None
+
+    partial = [name for name in candidates if normalized_query in norm_text(name)]
+    if len(partial) == 1:
+        return partial[0], None
+
+    candidate_keys = {norm_text(name): name for name in candidates}
+    close = difflib.get_close_matches(
+        normalized_query, list(candidate_keys), n=1, cutoff=0.76
+    )
+    return (None, candidate_keys[close[0]]) if close else (None, None)
+
+
+def _add_mood(st: dict, mood_id: str) -> None:
+    if mood_id in MOOD_TASTE and MOOD_TASTE[mood_id] not in st["moods"]:
+        st["moods"].append(MOOD_TASTE[mood_id])
+
+    if mood_id in MOOD_ARCH:
+        st["archetype"] = MOOD_ARCH[mood_id]
+
+
+def _match_person(text: str) -> str | None:
+    hits = rec.people_search(text.strip(), 5)
+    query = norm_text(text.strip())
+
+    for person in hits:
+        if query == norm_text(person):
+            return person
+
+    matches = [
+        person for person in hits
+        if query in norm_text(person)
+    ]
+
+    if len(matches) == 1:
+        return matches[0]
+
+    return None
+
+
+SKIP_RESPONSES = {
+    "bilmiyorum", "yok", "fark etmez", "sen sec", "aklima gelmiyor", "onemli degil",
+    "tercihim yok", "tercih yok", "herhangi biri", "kim olursa",
+    "i dont know", "dont know", "none", "doesnt matter", "it doesnt matter", "does not matter",
+    "you choose", "no preference", "no specific", "no particular", "anyone", "any actor",
+    "any director", "skip",
+}
+
+
+def _is_skip(text: str) -> bool:
+    normalized = norm_text(text).casefold()
+    normalized = re.sub(r"(?<=\w)['’](?=\w)", "", normalized)
+    normalized = re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+    if normalized in SKIP_RESPONSES:
+        return True
+    return bool(re.search(
+        r"\b(?:oyuncu|yonetmen|actor|actress|director)\b.*"
+        r"\b(?:tercihim yok|tercih yok|fark etmez|no preference|doesnt matter|does not matter)\b",
+        normalized,
+    ))
+
+
+def _mark_skipped(st: dict, slot: str) -> None:
+    st.setdefault("skipped", [])
+    st.setdefault("loved_matched", False)
+    if slot and slot not in st["asked"]:
+        st["asked"].append(slot)
+    if slot and slot not in st["skipped"]:
+        st["skipped"].append(slot)
+    if slot == "loved":
+        if "why" not in st["asked"]:
+            st["asked"].append("why")
+        if "why" not in st["skipped"]:
+            st["skipped"].append("why")
+
+
+def absorb(
+    st: dict,
+    text: str,
+    chip_id: str,
+    genres: list[str],
+    refine: bool,
+    parsed_message: dict | None = None,
+) -> bool:
+    """Apply a chip or typed text to the state. Returns True if something was understood."""
+    slot = st["slot"]
+    found = False
+    mood_given = False
+    slot_satisfied = False
+    st.setdefault("skipped", [])
+    st.setdefault("loved_matched", False)
+    st["unsupported"] = []
+    st["rating_source"] = None
+
+    if chip_id == "skip" or (text and not chip_id and _is_skip(text)):
+        if slot == "person":
+            st["filters"].pop("person", None)
+            st["filters"].pop("persons", None)
+            st["filters"].pop("persons_all", None)
+            st["filters"].pop("person_role", None)
+        _mark_skipped(st, slot)
+        return True
+
+    if chip_id:
+        chip = next((c for c in CHIPS.get(slot, []) + CHIPS["refine"] if c[0] == chip_id), None)
+        if chip:
+            slot_satisfied = True
+            if chip[3]:
+                st["moods"].append(chip[3])
+            st["filters"] = merge(st["filters"], chip[4])
+            if chip_id in MOOD_ARCH and not st["archetype"]:
+                st["archetype"] = MOOD_ARCH[chip_id]
+            found = True
+            if text:
+                st["said"].append(re.sub(r"^[^\w]+", "", text))
+    elif text:
+        n = norm_text(text)
+        parsed = parsed_message or parse_text(text, genres)
+        slot_satisfied = slot in parsed["hits"]
+        st["unsupported"] = parsed["unsupported"]
+        st["rating_source"] = parsed["rating_source"]
+        person_requests = [
+            (name, "cast")
+            for name in parsed["filters"].get("persons", [])
+        ] + [
+            (name, "director")
+            for name in parsed["filters"].get("directors", [])
+        ]
+        if parsed["filters"].get("person"):
+            person_requests.append((
+                parsed["filters"]["person"],
+                parsed["filters"].get("person_role"),
+            ))
+        if not person_requests:
+            request = _person_request(text)
+            person_requests = [request] if request else []
+        if not person_requests and slot == "person" and not refine and len(text) >= 3:
+            person_requests = [(text, None)]
+        if slot == "loved" and not refine:
+            hit = next((t for t in rec.titles_search(text, 3)
+                        if norm_text(t["title"]) == n or norm_text(t["title"]).startswith(n)), None)
+            if not hit:
+                return False
+            slot_satisfied = slot == "loved"
+            st["loved_matched"] = True
+            if hit["id"] not in st["seen"]:
+                st["seen"].append(hit["id"])
+            taste = f"films like {rec.film_blurb(hit['id'])}"
+            if taste not in st["moods"]:
+                st["moods"].append(taste)
+            found = True
+        else:
+            previous_themes = set(st["filters"].get("required_themes", []))
+            requested_themes = set(parsed["filters"].get("required_themes", []))
+            if requested_themes:
+                replaced_themes = previous_themes - requested_themes
+            else:
+                replaced_themes = previous_themes & set(parsed["filters"].get("exclude_themes", []))
+            if replaced_themes:
+                replaced_patterns = [
+                    rec.THEMES[theme][0] for theme in replaced_themes if theme in rec.THEMES
+                ]
+                for key in ("moods", "said"):
+                    st[key] = [
+                        item for item in st[key]
+                        if not any(re.search(pattern, norm_text(item)) for pattern in replaced_patterns)
+                    ]
+            for k in parsed["clear"]:
+                st["filters"].pop(k, None)
+            constrained = bool(parsed["filters"] or parsed["clear"] or parsed["invalid"] or parsed["unsupported"])
+            person_pending = False
+            if person_requests:
+                requested_people = [
+                    {"query": query, "role": role or "cast"}
+                    for query, role in person_requests
+                ]
+                persons_all = parsed["filters"].get("persons_all", True)
+                parsed["filters"].pop("person", None)
+                parsed["filters"].pop("persons", None)
+                parsed["filters"].pop("directors", None)
+                parsed["filters"].pop("persons_all", None)
+                parsed["filters"].pop("person_role", None)
+                if len(person_requests) == 1:
+                    query, role = person_requests[0]
+                    role = role or "cast"
+                    person, suggestion = _resolve_person(query)
+                    if person:
+                        if parsed.get("structured"):
+                            if role == "director":
+                                parsed["filters"]["directors"] = [person]
+                            else:
+                                parsed["filters"]["persons"] = [person]
+                                parsed["filters"]["persons_all"] = persons_all
+                                parsed["filters"]["person_role"] = "cast"
+                        else:
+                            parsed["filters"]["person"] = person
+                            parsed["filters"]["person_role"] = (
+                                role or rec.person_role(person) or "cast"
+                            )
+                    else:
+                        st["pending_person"] = {
+                            "kind": "confirm" if suggestion else "not_found",
+                            "query": query,
+                            "suggestion": suggestion,
+                            "role": role or "cast",
+                            "refine": refine,
+                        }
+                        person_pending = True
+                else:
+                    resolved = {}
+                    unresolved = []
+                    suggestions = {}
+                    for query, role in person_requests:
+                        role = role or "cast"
+                        key = f"{role}:{norm_text(query)}"
+                        person, suggestion = _resolve_person(query)
+                        if person:
+                            resolved[key] = person
+                            continue
+                        unresolved.append({"query": query, "role": role})
+                        suggestions[key] = suggestion
+                    if unresolved:
+                        current = unresolved.pop(0)
+                        current_key = f"{current['role']}:{norm_text(current['query'])}"
+                        st["pending_person"] = {
+                            "multi": True,
+                            "kind": "confirm" if suggestions[current_key] else "not_found",
+                            "query": current["query"],
+                            "suggestion": suggestions[current_key],
+                            "role": current["role"],
+                            "refine": refine,
+                            "requested": requested_people,
+                            "resolved": resolved,
+                            "remaining": unresolved,
+                            "suggestions": suggestions,
+                            "persons_all": persons_all,
+                        }
+                        person_pending = True
+                    else:
+                        actors = [
+                            resolved[f"cast:{norm_text(item['query'])}"]
+                            for item in requested_people if item["role"] == "cast"
+                        ]
+                        directors = [
+                            resolved[f"director:{norm_text(item['query'])}"]
+                            for item in requested_people if item["role"] == "director"
+                        ]
+                        if actors:
+                            parsed["filters"]["persons"] = actors
+                            parsed["filters"]["persons_all"] = persons_all
+                            parsed["filters"]["person_role"] = "cast"
+                        if directors:
+                            parsed["filters"]["directors"] = directors
+            if slot == "age" and not refine and "min_rating" not in parsed["filters"]:
+                a = _age_from(n)
+                if a is not None:
+                    if a < 17:
+                        st["filters"] = merge(st["filters"], {"max_cert": "PG-13" if a >= 12 else "PG"})
+                    found = True
+            st["filters"] = merge(st["filters"], parsed["filters"])
+
+            # Remove mood preferences that conflict with excluded genres.
+            excluded_genres = set(st["filters"].get("exclude_genres", []))
+            for mid, genre in MOOD_GENRES.items():
+                if genre not in excluded_genres:
+                    continue
+                st["moods"] = [
+                    value for value in st["moods"]
+                    if value != MOOD_TASTE.get(mid)
+                    and not re.search(MOODS[mid], norm_text(value))
+                ]
+                if st["archetype"] == MOOD_ARCH.get(mid):
+                    st["archetype"] = ""
+
+            for mid in parsed["moods"]:
+                _add_mood(st, mid)
+                mood_given = True
+            if parsed["hits"] or parsed["filters"] or parsed["clear"] or parsed["unsupported"]:
+                found = True
+
+            for key in parsed["filters"].get("required_themes", []):
+                taste = rec.THEME_TASTE.get(key)
+                if taste and taste not in st["moods"]:
+                    st["moods"].append(taste)
+            if parsed["filters"].get("arthouse"):
+                taste = "high-rated niche arthouse, festival and auteur cinema"
+                if taste not in st["moods"]:
+                    st["moods"].append(taste)
+
+            mood_text = "" if person_pending else _strip_viewing_context(text)
+            if parsed["filters"].get("exclude_genres") or parsed["filters"].get("exclude_countries"):
+                # Do not embed rejected filters as positive preferences.
+                mood_text = ""
+            elif parsed["filters"].get("exclude_themes"):
+                # Do not embed the negative theme phrase as a positive taste.
+                mood_text = re.split(r"\b(?:ama|fakat|ancak|but|however)\b", text, maxsplit=1, flags=re.I)[0].strip()
+                if mood_text == text.strip():
+                    mood_text = ""
+            descriptive = (not constrained) or bool(parsed["moods"])
+            rating_only = ("min_rating" in parsed["filters"] or "min_rating" in parsed["invalid"]
+                           or "imdb_rating" in parsed["unsupported"])
+            if (len(mood_text) >= 3 and not parsed["clear"] and not parsed["invalid"] and not rating_only
+                    and (refine or slot in ("mood", "extra", "why") or (not slot and descriptive))):
+                if mood_text not in st["moods"]:
+                    st["moods"].append(mood_text)
+                found = True
+                if slot in ("mood", "extra", "why"):
+                    slot_satisfied = True
+                if not slot:
+                    mood_given = True
+            for h in parsed["hits"]:
+                if h not in st["asked"]:
+                    st["asked"].append(h)
+        if found:
+            cleaned = re.sub(r"^[^\w]+", "", text)
+            if cleaned and not parsed["clear"]:
+                st["said"].append(cleaned)
+    if found and slot and slot_satisfied and slot not in st["asked"]:
+        st["asked"].append(slot)
+    if mood_given and "mood" not in st["asked"]:
+        st["asked"].append("mood")
+    return found
+
+
+def respond(st: dict, tr: bool, ready: bool, ack: str, ui: dict, chips: list | None = None, reply: str | None = None) -> dict:
+    i = 1 if tr else 0
+    covered = ui_slots({**st.get("filters", {}), **ui})
+    nxt = None
+    if not ready and chips is None:
+        slots = FLOWS[st["flow"]]
+        if st["flow"] == "undecided" and not st.get("loved_matched"):
+            slots = [s for s in slots if s != "why"]
+        nxt = next((s for s in slots if s not in st["asked"] and s not in covered), None)
+        ready = nxt is None
+    prefix = (ack + "\n\n") if ack else ""
+    if ready:
+        st["slot"] = ""
+        chips = chips_for("refine", tr)[:-1]
+        text = prefix + READY[i]
+    elif nxt:
+        st["slot"], chips, text = nxt, chips_for(nxt, tr), prefix + Q[nxt][i]
+    else:  # clarify or retry
+        text = reply or ""
+    return {
+        "reply": text, "chips": chips or [], "ready": ready, "state": st,
+        "taste": " ".join(st["moods"]).strip() or "a well-loved, crowd-pleasing film",
+        "said": " ; ".join(st["said"])[-300:], "filters": st["filters"],
+        "archetype": st["archetype"], "exclude_ids": st["seen"],
+    }
+
+
+def _person_prompt(st: dict, tr: bool, ui: dict, retry: bool = False) -> dict:
+    pending = st["pending_person"]
+    role = "yönetmen" if pending["role"] == "director" else "oyuncu"
+    if pending["kind"] == "confirm":
+        name = pending["suggestion"]
+        reply = f"{name} mı demek istedin?" if tr else f"Did you mean {name}?"
+        chips = [
+            {"id": "person:confirm", "label": "Evet" if tr else "Yes"},
+            {"id": "person:retry", "label": "Başka isim" if tr else "Another name"},
+        ]
+    elif retry:
+        reply = (
+            f"Başka bir {role} adı yaz." if tr
+            else f"Type another {role} name."
+        )
+        chips = [{"id": "person:skip", "label": "Geç" if tr else "Skip"}]
+    else:
+        query = pending["query"]
+        reply = (
+            f"'{query}' adında bir {role} bulamadım, yazımı kontrol eder misin? Yeni bir isim yaz."
+            if tr else
+            f"I couldn't find a {role} named '{query}'. Could you check the spelling and try another name?"
+        )
+        chips = [{"id": "person:skip", "label": "Geç" if tr else "Skip"}]
+    return respond(st, tr, False, "", ui, chips=chips, reply=reply)
+
+
+def _advance_multi_person(
+    st: dict, pending: dict, person: str, tr: bool, ui: dict
+) -> dict:
+    current_key = f"{pending['role']}:{norm_text(pending['query'])}"
+    pending["resolved"][current_key] = person
+    if pending["remaining"]:
+        next_person = pending["remaining"].pop(0)
+        next_query = next_person["query"]
+        next_role = next_person.get("role", "cast")
+        next_key = f"{next_role}:{norm_text(next_query)}"
+        pending.update({
+            "kind": "confirm" if pending["suggestions"].get(next_key) else "not_found",
+            "query": next_query,
+            "suggestion": pending["suggestions"].get(next_key),
+            "role": next_role,
+        })
+        return _person_prompt(st, tr, ui)
+
+    requested = [
+        item if isinstance(item, dict) else {"query": item, "role": "cast"}
+        for item in pending["requested"]
+    ]
+    actors = [
+        pending["resolved"].get(
+            f"cast:{norm_text(item['query'])}",
+            pending["resolved"].get(norm_text(item["query"])),
+        )
+        for item in requested if item.get("role", "cast") == "cast"
+    ]
+    directors = [
+        pending["resolved"].get(
+            f"director:{norm_text(item['query'])}",
+            pending["resolved"].get(norm_text(item["query"])),
+        )
+        for item in requested if item.get("role") == "director"
+    ]
+    st["filters"].pop("person", None)
+    if actors:
+        st["filters"]["persons"] = sorted(set(st["filters"].get("persons", []) + actors))
+        st["filters"]["persons_all"] = pending["persons_all"]
+        st["filters"]["person_role"] = "cast"
+    if directors:
+        st["filters"]["directors"] = sorted(set(st["filters"].get("directors", []) + directors))
+    st.pop("pending_person", None)
+    st["said"].extend(actors + directors)
+    if "person" not in st["asked"]:
+        st["asked"].append("person")
+    return respond(st, tr, pending["refine"], "", ui)
+
+
+def _handle_pending_person(
+    st: dict, text: str, chip_id: str, tr: bool, ui: dict
+) -> dict | None:
+    pending = st.get("pending_person")
+    if not pending or not (text or chip_id):
+        return None
+
+    normalized = norm_text(text).strip()
+    yes = normalized in {"evet", "dogru", "aynen", "yes", "yeah", "correct"}
+    no = normalized in {"hayir", "degil", "no", "nope"}
+    if chip_id == "person:skip":
+        st.pop("pending_person", None)
+        _mark_skipped(st, "person")
+        return respond(st, tr, False, "", ui)
+    if pending.get("multi"):
+        if pending["kind"] == "confirm" and (chip_id == "person:confirm" or yes):
+            return _advance_multi_person(st, pending, pending["suggestion"], tr, ui)
+        if pending["kind"] == "confirm" and (chip_id == "person:retry" or no):
+            pending.update({"kind": "not_found", "query": "", "suggestion": None})
+            return _person_prompt(st, tr, ui, retry=True)
+        query = text.strip()
+        person, suggestion = _resolve_person(query)
+        if person:
+            return _advance_multi_person(st, pending, person, tr, ui)
+        pending.update({
+            "kind": "confirm" if suggestion else "not_found",
+            "query": query,
+            "suggestion": suggestion,
+        })
+        return _person_prompt(st, tr, ui)
+    if pending["kind"] == "confirm" and (chip_id == "person:confirm" or yes):
+        person = pending["suggestion"]
+        st["filters"]["person"] = person
+        st["filters"]["person_role"] = pending["role"]
+        st.pop("pending_person", None)
+        st["said"].append(person)
+        if "person" not in st["asked"]:
+            st["asked"].append("person")
+        return respond(st, tr, pending["refine"], "", ui)
+    if pending["kind"] == "confirm" and (chip_id == "person:retry" or no):
+        pending.update({"kind": "not_found", "query": "", "suggestion": None})
+        return _person_prompt(st, tr, ui, retry=True)
+
+    request = _person_request(text) if text else None
+    query, role = request if request else (text, pending["role"])
+    person, suggestion = _resolve_person(query)
+    if person:
+        st["filters"]["person"] = person
+        st["filters"]["person_role"] = role or pending["role"]
+        st.pop("pending_person", None)
+        st["said"].append(person)
+        if "person" not in st["asked"]:
+            st["asked"].append("person")
+        return respond(st, tr, pending["refine"], "", ui)
+
+    pending.update({
+        "kind": "confirm" if suggestion else "not_found",
+        "query": query,
+        "suggestion": suggestion,
+        "role": role or pending["role"],
+    })
+    return _person_prompt(st, tr, ui)
+
+
+def _is_greeting(text: str) -> bool:
+    normalized = norm_text(text).strip()
+    normalized = re.sub(r"[,.!?]+", " ", normalized)
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    return bool(re.fullmatch(
+        r"(?:selam(?:un aleykum)?|merhaba|hey|hi|hello|naber|ne haber|"
+        r"nasilsin|nasil gidiyor|naptin|ne yapiyorsun|what'?s up|"
+        r"how are you|how'?s it going|good morning|good evening)"
+        r"(?:\s+[\w]+){0,3}",
+        normalized,
+    ))
+
+
+def _first_message_intent(
+    text: str,
+    genres: list[str],
+    slot: str,
+    has_ui_filters: bool,
+    parsed: dict | None = None,
+) -> str:
+    normalized = norm_text(text)
+    if re.search(
+        r"\b(films?|movies?|diziler?|series|tv\s+shows?|watch|watching|"
+        r"izle\w*|oner\w*|tavsiye|recommend\w*)\b",
+        normalized,
+    ) or _person_request(text):
+        return "film"
+    if _is_greeting(text):
+        return "greeting"
+    if _is_skip(text) or slot in {"loved", "why"}:
+        return "film"
+
+    parsed = parsed or parse_text(text, genres)
+    is_question = "?" in text or bool(re.search(
+        r"\b(what|who|why|where|when|how|ne|kim|neden|niye|neresi|nerede|nasil)\b",
+        normalized,
+    ))
+    movie_filters = {
+        "genres", "exclude_genres", "required_themes", "exclude_themes",
+        "exclude_collections", "arthouse", "person", "persons", "directors",
+        "max_cert", "min_year",
+        "max_year", "min_rating", "max_runtime", "countries", "exclude_countries",
+    }
+    if (
+        movie_filters.intersection(parsed["filters"])
+        or parsed["moods"]
+        or parsed["unsupported"]
+        or {"age", "era", "extra", "genre", "mood", "person"}.intersection(parsed["hits"])
+        or (
+            parsed["filters"].get("country")
+            and (slot == "country" or has_ui_filters)
+            and not is_question
+        )
+    ):
+        return "film"
+    return "off_topic"
+
+
+def _intent_reply(intent: str, tr: bool, text: str) -> str:
+    if intent == "greeting":
+        if tr:
+            if re.search(r"\b(naptin|naber|ne haber|nasilsin)\b", norm_text(text)):
+                return "İyiyim, teşekkürler! Sen ne izlemek istersin?"
+            return "Selam! Ne izlemek istersin?"
+        if re.search(r"\b(what'?s up|how are you|how'?s it going)\b", norm_text(text)):
+            return "I'm good, thanks! What would you like to watch?"
+        return "Hi! What would you like to watch?"
+    return (
+        "Ben yalnızca film ve dizi konusunda yardımcı olabiliyorum. Ne izlemek istersin?"
+        if tr else
+        "I can only help with movie and TV recommendations. What would you like to watch?"
+    )
+
+
+def run(
+    action: str,
+    text: str,
+    chip_id: str,
+    state: dict,
+    lang: str,
+    ui: dict,
+    flow: str,
+    strict_structured: bool = False,
+) -> dict:
+    tr = lang == "Turkish"
+    i = 1 if tr else 0
+    genres = rec.facets()["genres"]
+    st = new_state(flow) if (action == "start" or not state) else _ensure_state(state, flow)
+
+    # Keep a single source of truth when UI and chat specify country filters.
+    if "countries" in ui:
+        st.get("filters", {}).pop("country", None)
+    elif "country" in ui:
+        st.get("filters", {}).pop("countries", None)
+
+    # Keep chat-derived filters across turns while letting active UI values win.
+    st["filters"] = {**st.get("filters", {}), **ui}
+
+    text = (text or "").strip()
+    parsed_message = None
+    if text and not chip_id:
+        parsed_message = parse_user_message(
+            text, genres, st, strict=strict_structured
+        )
+        detected_language = parsed_message.get("language")
+        if detected_language in {"English", "Turkish"}:
+            lang = detected_language
+            tr = lang == "Turkish"
+            i = 1 if tr else 0
+    if action == "pick":
+        return respond(st, tr, True, "", ui)
+    pending_result = _handle_pending_person(st, text, chip_id, tr, ui)
+    if pending_result:
+        return pending_result
+    first_message = (
+        not st.get("intent_checked")
+        and not st.get("asked")
+        and not st.get("said")
+        and not st.get("moods")
+    )
+    if first_message and text and not chip_id:
+        intent = _first_message_intent(
+            text, genres, st.get("slot", ""), bool(ui), parsed_message
+        )
+        if intent != "film":
+            st["slot"] = ""
+            return respond(
+                st,
+                tr,
+                False,
+                "",
+                ui,
+                chips=[],
+                reply=_intent_reply(intent, tr, text),
+            )
+        st["intent_checked"] = True
+    elif first_message and chip_id:
+        st["intent_checked"] = True
+
+    before = {k: (list(v) if isinstance(v, list) else v) for k, v in st["filters"].items()}
+    slot_before = st["slot"]
+    found = absorb(
+        st,
+        text,
+        chip_id,
+        genres,
+        refine=(action == "refine"),
+        parsed_message=parsed_message,
+    ) if (text or chip_id) else True
+    if st.get("pending_person"):
+        return _person_prompt(st, tr, ui)
+    ack = describe(st["filters"], before, tr, st.get("unsupported"), st.get("rating_source")) if (text and not chip_id) else ""
+
+    note = conflict_note(st["filters"], tr)
+    if note:
+        ack = (ack + " " + note).strip()
+
+    if action == "refine":
+        if not found:  # nothing understood: ask instead of searching blindly
+            return respond(st, tr, False, "", ui, chips=chips_for("refine", tr)[:-1], reply=CLARIFY[i])
+        return respond(st, tr, True, ack, ui)
+    if text and not chip_id and not found and slot_before:  # re-ask the same question
+        st["slot"] = slot_before
+        hint = HINT.get(slot_before, ("", ""))[i]
+        return respond(st, tr, False, "", ui, chips=chips_for(slot_before, tr),
+                       reply=f"{NOT_UNDERSTOOD[i]} {hint or Q[slot_before][i]}")
+    return respond(st, tr, False, ack, ui)

@@ -99,29 +99,6 @@ export default function FilterPanel(p: Props) {
   </div>
 </fieldset>
 
-<label className={lab}>
-  Avoid genre
-  <select
-    className={sel}
-    value={f.exclude_genres?.[0] ?? ""}
-    onChange={(e) =>
-      p.setFilter(
-        "exclude_genres",
-        e.target.value ? [e.target.value] : undefined
-      )
-    }
-  >
-    <option value="">Nothing to avoid</option>
-    {facets?.genres.map((g) => (
-      <option key={g} value={g}>
-        {g}
-      </option>
-    ))}
-  </select>
-</label>
-          ))}
-        </div>
-      </fieldset>
       <fieldset className={lab}>
         <legend>Avoid genre <span className="text-xs text-cream/50">(choose any number)</span></legend>
         <div className="mt-1 max-h-32 overflow-y-auto rounded-sm border border-gold/40 bg-black px-3 py-2">
