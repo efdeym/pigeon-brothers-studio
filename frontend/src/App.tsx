@@ -1042,7 +1042,7 @@ onDelete={(id) => void handleDeleteChat(id)}
             </div>
             {backendNote && <div className="shrink-0 bg-amber px-4 py-1.5 text-center font-mono text-xs text-black">⚠ {backendNote}</div>}
 
-            <div ref={boxRef} className="relative h-[62vh] space-y-4 overflow-y-auto px-4 py-4 lg:h-auto lg:min-h-0 lg:flex-1">
+            <div ref={boxRef} className="relative h-[62vh] min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4 lg:h-auto lg:min-h-0 lg:flex-1">
               {items.map((it, idx) => (
                 <div key={it.id} ref={idx === lastIdx ? lastRef : undefined}>
                   {it.kind === "bot" && (

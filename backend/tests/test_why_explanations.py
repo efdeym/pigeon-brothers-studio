@@ -37,7 +37,7 @@ class WhyExplanationTests(unittest.TestCase):
     def test_synopsis_is_taken_from_the_candidate_overview(self):
         item = candidate()
         with patch.object(
-            rec.ollama,
+            rec._ollama_client,
             "chat",
             return_value=llm_result("A comedy and drama from 2020."),
             create=True,
@@ -201,7 +201,7 @@ class WhyExplanationTests(unittest.TestCase):
         item = candidate()
         invented_why = "Directed by Christopher Nolan and starring Zendaya."
         with patch.object(
-            rec.ollama, "chat", return_value=llm_result(invented_why), create=True
+            rec._ollama_client, "chat", return_value=llm_result(invented_why), create=True
         ):
             _, picks = rec.choose("a family story", "", [item], "mock", "English", 1)
 
@@ -212,7 +212,7 @@ class WhyExplanationTests(unittest.TestCase):
     def test_unverified_emotional_and_absolute_claims_are_not_accepted(self):
         item = candidate(genres="Romance")
         why = "This will make you laugh and is exactly what you wanted."
-        with patch.object(rec.ollama, "chat", return_value=llm_result(why), create=True):
+        with patch.object(rec._ollama_client, "chat", return_value=llm_result(why), create=True):
             _, picks = rec.choose(
                 "a quiet historical documentary", "", [item], "mock", "English", 1
             )
@@ -223,7 +223,7 @@ class WhyExplanationTests(unittest.TestCase):
     def test_irrelevant_explanation_is_not_accepted_for_requested_genre(self):
         item = candidate(genres="Romance")
         why = "A romance about a family returning home."
-        with patch.object(rec.ollama, "chat", return_value=llm_result(why), create=True):
+        with patch.object(rec._ollama_client, "chat", return_value=llm_result(why), create=True):
             _, picks = rec.choose(
                 "I want a science fiction film", "science fiction", [item], "mock", "English", 1
             )
@@ -233,7 +233,7 @@ class WhyExplanationTests(unittest.TestCase):
 
     def test_requested_matching_genre_is_prioritized_in_explanation(self):
         item = candidate(genres="Drama|Comedy|Science Fiction")
-        with patch.object(rec.ollama, "chat", return_value=llm_result("A great film."), create=True):
+        with patch.object(rec._ollama_client, "chat", return_value=llm_result("A great film."), create=True):
             _, picks = rec.choose(
                 "I want science fiction", "science fiction", [item], "mock", "English", 1
             )
@@ -242,7 +242,7 @@ class WhyExplanationTests(unittest.TestCase):
 
     def test_excluded_genre_is_not_reported_as_a_requested_genre(self):
         item = candidate(genres="Comedy")
-        with patch.object(rec.ollama, "chat", return_value=llm_result("A comedy."), create=True):
+        with patch.object(rec._ollama_client, "chat", return_value=llm_result("A comedy."), create=True):
             _, picks = rec.choose(
                 "I want a comedy with no animation", "no animation", [item], "mock", "English", 1
             )
@@ -253,7 +253,7 @@ class WhyExplanationTests(unittest.TestCase):
     def test_unverified_plot_details_are_not_accepted(self):
         item = candidate()
         why = "The family travels to Mars and meets an alien king."
-        with patch.object(rec.ollama, "chat", return_value=llm_result(why), create=True):
+        with patch.object(rec._ollama_client, "chat", return_value=llm_result(why), create=True):
             _, picks = rec.choose("a family story", "", [item], "mock", "English", 1)
 
         self.assertNotIn("Mars", picks[0]["why"])
@@ -262,7 +262,7 @@ class WhyExplanationTests(unittest.TestCase):
     def test_mixed_language_llm_output_uses_english_fallback(self):
         item = candidate()
         with patch.object(
-            rec.ollama,
+            rec._ollama_client,
             "chat",
             return_value=llm_result("Bu film aileyi anlatıyor ve samimi bir hikâye sunuyor."),
             create=True,
@@ -275,7 +275,7 @@ class WhyExplanationTests(unittest.TestCase):
     def test_turkish_fallback_localizes_genre_names(self):
         item = candidate(genres="Comedy|Drama")
         with patch.object(
-            rec.ollama,
+            rec._ollama_client,
             "chat",
             return_value=llm_result("This is a comedy film that everyone remembers."),
             create=True,
@@ -289,7 +289,7 @@ class WhyExplanationTests(unittest.TestCase):
 
     def test_turkish_why_discloses_a_nonmatching_genre(self):
         item = candidate(genres="Romance")
-        with patch.object(rec.ollama, "chat", return_value=llm_result("Komedi filmi."), create=True):
+        with patch.object(rec._ollama_client, "chat", return_value=llm_result("Komedi filmi."), create=True):
             _, picks = rec.choose(
                 "Bilim kurgu filmi istiyorum", "Bilim kurgu", [item], "mock", "Turkish", 1
             )
@@ -301,7 +301,7 @@ class WhyExplanationTests(unittest.TestCase):
     def test_invalid_llm_response_falls_back_to_candidate_template(self):
         item = candidate()
         with patch.object(
-            rec.ollama, "chat", side_effect=ValueError("invalid JSON"), create=True
+            rec._ollama_client, "chat", side_effect=ValueError("invalid JSON"), create=True
         ):
             intro, picks = rec.choose("a family story", "", [item], "mock", "English", 1)
 
@@ -314,7 +314,7 @@ class WhyExplanationTests(unittest.TestCase):
         item = candidate()
         echoed = "Choose from the following films: movie-802. Return JSON only."
         with patch.object(
-            rec.ollama, "chat", return_value={"message": {"content": echoed}}, create=True
+            rec._ollama_client, "chat", return_value={"message": {"content": echoed}}, create=True
         ):
             intro, _ = rec.choose("a comedy", "a comedy", [item], "mock", "English", 1)
         self.assertIn("The Quiet Summer (2020)", intro)
@@ -324,7 +324,7 @@ class WhyExplanationTests(unittest.TestCase):
     def test_echoed_prompt_instructions_use_safe_fallback(self):
         item = candidate()
         echoed = "Keep film titles exactly as given; never invent facts."
-        with patch.object(rec.ollama, "chat", return_value=llm_result("A comedy film.", echoed), create=True):
+        with patch.object(rec._ollama_client, "chat", return_value=llm_result("A comedy film.", echoed), create=True):
             intro, _ = rec.choose("a comedy", "a comedy", [item], "mock", "English", 1)
         self.assertIn("The Quiet Summer (2020)", intro)
         self.assertNotIn("Keep film titles exactly as given", intro)
@@ -332,7 +332,7 @@ class WhyExplanationTests(unittest.TestCase):
     def test_internal_candidate_id_in_intro_uses_safe_fallback(self):
         item = candidate()
         with patch.object(
-            rec.ollama, "chat", return_value=llm_result("A comedy film.", "Tonight's pick is movie-802."), create=True
+            rec._ollama_client, "chat", return_value=llm_result("A comedy film.", "Tonight's pick is movie-802."), create=True
         ):
             intro, _ = rec.choose("a comedy", "a comedy", [item], "mock", "English", 1)
         self.assertIn("The Quiet Summer (2020)", intro)
@@ -341,7 +341,7 @@ class WhyExplanationTests(unittest.TestCase):
     def test_turkish_intro_uses_candidate_metadata(self):
         item = candidate()
         intro_text = "Bu akşam için güzel bir seçim."
-        with patch.object(rec.ollama, "chat", return_value=llm_result("Bir komedi filmi.", intro_text), create=True):
+        with patch.object(rec._ollama_client, "chat", return_value=llm_result("Bir komedi filmi.", intro_text), create=True):
             intro, _ = rec.choose("komedi", "komedi", [item], "mock", "Turkish", 1)
         self.assertTrue(intro.startswith("Bu akşam için seçtiklerim:"))
         self.assertIn("The Quiet Summer (2020)", intro)
@@ -351,7 +351,7 @@ class WhyExplanationTests(unittest.TestCase):
     def test_english_intro_uses_candidate_metadata(self):
         item = candidate()
         intro_text = "A thoughtful choice for tonight."
-        with patch.object(rec.ollama, "chat", return_value=llm_result("A comedy film.", intro_text), create=True):
+        with patch.object(rec._ollama_client, "chat", return_value=llm_result("A comedy film.", intro_text), create=True):
             intro, _ = rec.choose("a comedy", "a comedy", [item], "mock", "English", 1)
         self.assertTrue(intro.startswith("Tonight's picks:"))
         self.assertIn("The Quiet Summer (2020)", intro)
@@ -370,7 +370,7 @@ class WhyExplanationTests(unittest.TestCase):
             "A Paris detective uncovers a secret casino before the city is destroyed."
         )
         with patch.object(
-            rec.ollama,
+            rec._ollama_client,
             "chat",
             return_value=llm_result("A comedy film.", unrelated_intro, item["id"]),
             create=True,
@@ -397,7 +397,7 @@ class WhyExplanationTests(unittest.TestCase):
             "The Spanish Apartment is a romantic comedy directed by Cédric Klapisch."
         )
         with patch.object(
-            rec.ollama,
+            rec._ollama_client,
             "chat",
             return_value=llm_result("A thriller.", unrelated_intro, item["id"]),
             create=True,
@@ -414,7 +414,7 @@ class WhyExplanationTests(unittest.TestCase):
         item = candidate()
         invented_intro = "Directed by Christopher Nolan and starring Zendaya."
         with patch.object(
-            rec.ollama,
+            rec._ollama_client,
             "chat",
             return_value=llm_result("A comedy.", invented_intro),
             create=True,
@@ -446,7 +446,7 @@ class WhyExplanationTests(unittest.TestCase):
                 }),
             },
         }
-        with patch.object(rec.ollama, "chat", return_value=response, create=True):
+        with patch.object(rec._ollama_client, "chat", return_value=response, create=True):
             intro, picks = rec.choose(
                 "two films", "", [spanish, windfall], "mock", "English", 2
             )

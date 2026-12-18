@@ -70,7 +70,7 @@ export default function FilterPanel(p: Props) {
             />
             Any genre
           </label>
-          {facets?.genres.map((genre) => (
+          {Array.from(new Set([...(facets?.genres ?? []), ...selectedGenres])).map((genre) => (
             <label key={genre} className="flex items-center gap-2 py-1">
               <input
                 type="checkbox"

@@ -128,7 +128,7 @@ class NoMatchAndEdgeCaseTests(unittest.TestCase):
             messages = self.request_asgi(body)
 
         self.assertEqual(
-            ["genres", "min_year", "max_year"],
+            [],
             observed["result"][1],
         )
         response_start = next(
@@ -144,8 +144,8 @@ class NoMatchAndEdgeCaseTests(unittest.TestCase):
                 "detail": {
                     "code": "NO_MATCH",
                     "web": "off",
-                    "relaxed": True,
-                    "dropped": ["genres", "min_year", "max_year"],
+                    "relaxed": False,
+                    "dropped": [],
                 },
             },
             payload,

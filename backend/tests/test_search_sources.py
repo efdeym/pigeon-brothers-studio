@@ -63,7 +63,7 @@ class SearchSourceTests(unittest.TestCase):
         self.old_imdb = rec._imdb
         self.addCleanup(setattr, rec, "_index", self.old_index)
         self.addCleanup(setattr, rec, "_imdb", self.old_imdb)
-        rec._index = self._mock_local_index([1, 2, 42, 43, 44, 88, 671, 910])
+        rec._index = self._mock_local_index([1, 2, 42, 43, 44, 61, 62, 63, 71, 72, 88, 671, 910])
         rec._holiday_keyword_ids.cache_clear()
         self.addCleanup(rec._holiday_keyword_ids.cache_clear)
         rec._halloween_keyword_id.cache_clear()
@@ -76,7 +76,6 @@ class SearchSourceTests(unittest.TestCase):
         self.addCleanup(rec._resolve_collection_movie_ids.cache_clear)
         rec._local_collection_movie_ids.cache_clear()
         self.addCleanup(rec._local_collection_movie_ids.cache_clear)
-        rec._index = self.local_index()
         rec._imdb = None
 
     def local_index(self, *movies):

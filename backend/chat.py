@@ -242,19 +242,27 @@ RATING_PATTERNS = (
 )
 
 
+STRICT_RATING_PATTERNS = (
+    r"\b(?:(?:imdb|tmdb)\s+)?(?:puan\w*|ratings?|scores?)\s*(?:above|over|higher\s+than|greater\s+than|more\s+than)\s*(?P<value>[+-]?\d+(?:[.,]\d+)?)\b",
+    r"\b(?:above|over|higher\s+than|greater\s+than|more\s+than)\s*(?P<value>[+-]?\d+(?:[.,]\d+)?)\s*(?:(?:imdb|tmdb)\s*)?(?:puan\w*|ratings?|scores?)\b",
+    r"\b(?:(?:imdb|tmdb)\s+)?(?:puan\w*|ratings?|scores?)\s*(?P<value>[+-]?\d+(?:[.,]\d+)?)\s*(?:[\'\u2019]?\s*(?:dan|den|tan|ten)\s+(?:yuksek|fazla|buyuk|ustunde|uzeri|fazlasi)|ustu\b|ustunde\b|yuksek\b|fazla\b)",
+)
+
+
 def _minimum_rating(n: str) -> tuple[float | None, bool]:
     """Return (rating, was_rating_phrase); reject values outside the 0-10 scale."""
-    for pattern in RATING_PATTERNS:
-        match = re.search(pattern, n)
-        if not match:
-            continue
-        try:
-            value = float(match.group("value").replace(",", "."))
-        except ValueError:
-            return None, True
-        if not 0 <= value <= 10:
-            return None, True
-        return value, True
+    for strict, patterns in ((True, STRICT_RATING_PATTERNS), (False, RATING_PATTERNS)):
+        for pattern in patterns:
+            match = re.search(pattern, n)
+            if not match:
+                continue
+            try:
+                value = float(match.group("value").replace(",", "."))
+            except ValueError:
+                return None, True
+            if not 0 <= value <= 10:
+                return None, True
+            return (value + 1e-6 if strict and value < 10 else value), True
     return None, False
 
 
@@ -1157,10 +1165,13 @@ def parse_user_message(
     rule_filters = fallback["filters"]
 
     # Preserve the structured parse; rules supplement explicit polarity and known aliases.
-    included_genres = set(filters.get("genres", [])) | set(rule_filters.get("genres", []))
-    excluded_genres = set(filters.get("exclude_genres", [])) | set(
-        rule_filters.get("exclude_genres", [])
+    rule_included_genres = set(rule_filters.get("genres", []))
+    rule_excluded_genres = set(rule_filters.get("exclude_genres", []))
+    llm_excluded_genres = set(filters.get("exclude_genres", [])) - (
+        rule_included_genres - rule_excluded_genres
     )
+    included_genres = set(filters.get("genres", [])) | rule_included_genres
+    excluded_genres = llm_excluded_genres | rule_excluded_genres
     included_genres -= excluded_genres
     if included_genres:
         filters["genres"] = sorted(included_genres)
@@ -1194,6 +1205,15 @@ def parse_user_message(
         filters["exclude_persons"] = sorted(set(
             filters.get("exclude_persons", [])
         ) | set(rule_filters["exclude_persons"]))
+    if (
+        filters.get("exclude_persons")
+        and not rule_filters.get("exclude_persons")
+        and not any(_clause_is_negative(c) for c in _split_clauses(norm_text(text)))
+    ):
+        promoted = filters.pop("exclude_persons")
+        filters["persons"] = list(dict.fromkeys(filters.get("persons", []) + promoted))
+        filters.setdefault("persons_all", True)
+        filters.setdefault("person_role", "cast")
 
     # Explicit lexical country detection wins over a model's uncertain guess.
     if any(key in rule_filters for key in ("country", "countries", "exclude_countries")):
@@ -1409,7 +1429,14 @@ def describe(new: dict, old: dict, tr: bool, unsupported=None, rating_source=Non
     if ch("max_runtime"):
         parts.append(f"en fazla {new['max_runtime']} dk" if tr else f"up to {new['max_runtime']} min")
     if ch("min_rating") and rating_source != "tmdb":
-        parts.append(f"minimum puan {new['min_rating']}" if tr else f"minimum rating {new['min_rating']}")
+        val = float(new["min_rating"])
+        base = round(val - 1e-6, 4)
+        is_strict = abs(val - (base + 1e-6)) < 1e-9 and abs(base - round(base, 2)) < 1e-9
+        num = f"{base:g}" if is_strict else f"{val:g}"
+        if is_strict:
+            parts.append(f"puanı {num} üstü" if tr else f"rating above {num}")
+        else:
+            parts.append(f"puanı en az {num}" if tr else f"rating at least {num}")
     if rating_source == "tmdb" and new.get("min_rating") is not None:
         value = new["min_rating"]
         parts.append(f"TMDB puanı en az {value}" if tr else f"minimum TMDB rating {value}")
@@ -1785,11 +1812,11 @@ def absorb(
                 parsed["filters"].pop("person_role", None)
                 if len(person_requests) == 1:
                     query, role = person_requests[0]
-                    role = role or "cast"
                     person, suggestion = _resolve_person(query)
                     if person:
+                        resolved_role = role or rec.person_role(person) or "cast"
                         if parsed.get("structured"):
-                            if role == "director":
+                            if resolved_role == "director":
                                 parsed["filters"]["directors"] = [person]
                             else:
                                 parsed["filters"]["persons"] = [person]
@@ -1797,9 +1824,7 @@ def absorb(
                                 parsed["filters"]["person_role"] = "cast"
                         else:
                             parsed["filters"]["person"] = person
-                            parsed["filters"]["person_role"] = (
-                                role or rec.person_role(person) or "cast"
-                            )
+                            parsed["filters"]["person_role"] = resolved_role
                     else:
                         st["pending_person"] = {
                             "kind": "confirm" if suggestion else "not_found",
@@ -1969,7 +1994,10 @@ def respond(st: dict, tr: bool, ready: bool, ack: str, ui: dict, chips: list | N
 
 def _person_prompt(st: dict, tr: bool, ui: dict, retry: bool = False) -> dict:
     pending = st["pending_person"]
-    role = "yönetmen" if pending["role"] == "director" else "oyuncu"
+    if tr:
+        role = "yönetmen" if pending["role"] == "director" else "oyuncu"
+    else:
+        role = "director" if pending["role"] == "director" else "actor"
     if pending["kind"] == "confirm":
         name = pending["suggestion"]
         reply = f"{name} mı demek istedin?" if tr else f"Did you mean {name}?"
@@ -2054,7 +2082,9 @@ def _handle_pending_person(
     normalized = norm_text(text).strip()
     yes = normalized in {"evet", "dogru", "aynen", "yes", "yeah", "correct"}
     no = normalized in {"hayir", "degil", "no", "nope"}
-    if chip_id == "person:skip":
+    if chip_id in {"person:skip", "skip"} or (
+        pending["kind"] != "confirm" and text and not chip_id and _is_skip(text)
+    ):
         st.pop("pending_person", None)
         _mark_skipped(st, "person")
         return respond(st, tr, False, "", ui)

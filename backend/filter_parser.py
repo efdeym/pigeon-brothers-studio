@@ -110,17 +110,17 @@ Rules:
 
 Examples:
 Message: "romantik komedi olup hem de yılbaşı teması olsun"
-JSON: {"actors":[],"directors":[],"include_genres":["Romance","Comedy"],"exclude_genres":[],"exclude_titles":[],"countries":[],"years":{"from":null,"to":null},"max_runtime":null,"themes":["yilbasi"],"language":"Turkish"}
+JSON: {"actors":[],"exclude_actors":[],"directors":[],"include_genres":["Romance","Comedy"],"exclude_genres":[],"exclude_titles":[],"countries":[],"years":{"from":null,"to":null},"max_runtime":null,"themes":["yilbasi"],"language":"Turkish"}
 Message: "emma watson olsun ama harry potter olmasın"
 JSON: {"actors":["Emma Watson"],"exclude_actors":[],"directors":[],"include_genres":[],"exclude_genres":[],"exclude_titles":["Harry Potter"],"countries":[],"years":{"from":null,"to":null},"max_runtime":null,"themes":[],"language":"Turkish"}
 Message: "Recommend a film starring Robert Pattinson without Zendaya or the Twilight series"
 JSON: {"actors":["Robert Pattinson"],"exclude_actors":["Zendaya"],"directors":[],"include_genres":[],"exclude_genres":[],"exclude_titles":["Twilight"],"countries":[],"years":{"from":null,"to":null},"max_runtime":null,"themes":[],"language":"English"}
 Message: "romaantik olmasın, komedi olsun"
-JSON: {"actors":[],"directors":[],"include_genres":["Comedy"],"exclude_genres":["Romance"],"exclude_titles":[],"countries":[],"years":{"from":null,"to":null},"max_runtime":null,"themes":[],"language":"Turkish"}
+JSON: {"actors":[],"exclude_actors":[],"directors":[],"include_genres":["Comedy"],"exclude_genres":["Romance"],"exclude_titles":[],"countries":[],"years":{"from":null,"to":null},"max_runtime":null,"themes":[],"language":"Turkish"}
 Message: "akşam kız arkadaşımla film izleyeceğiz, beni entelektüel gösterecek niş sanat filmleri öner"
-JSON: {"actors":[],"directors":[],"include_genres":[],"exclude_genres":[],"exclude_titles":[],"countries":[],"years":{"from":null,"to":null},"max_runtime":null,"themes":["arthouse"],"language":"Turkish"}
+JSON: {"actors":[],"exclude_actors":[],"directors":[],"include_genres":[],"exclude_genres":[],"exclude_titles":[],"countries":[],"years":{"from":null,"to":null},"max_runtime":null,"themes":["arthouse"],"language":"Turkish"}
 Message: "a short thriller, not too violent"
-JSON: {"actors":[],"directors":[],"include_genres":["Thriller"],"exclude_genres":[],"exclude_titles":[],"countries":[],"years":{"from":null,"to":null},"max_runtime":100,"themes":["!gore"],"language":"English"}
+JSON: {"actors":[],"exclude_actors":[],"directors":[],"include_genres":["Thriller"],"exclude_genres":[],"exclude_titles":[],"countries":[],"years":{"from":null,"to":null},"max_runtime":100,"themes":["!gore"],"language":"English"}
 Message: "bana sadece türk film öner Cem Yılmaz ve Yılmaz Erdoğan oynasın"
 JSON: {"actors":["Cem Yılmaz","Yılmaz Erdoğan"],"directors":[],"include_genres":[],"exclude_genres":[],"exclude_titles":[],"countries":["TR"],"years":{"from":null,"to":null},"max_runtime":null,"themes":[],"language":"Turkish"}
 Message: "tom holland'ın"
