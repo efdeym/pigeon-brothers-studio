@@ -80,6 +80,8 @@ class Filters(BaseModel):
     exclude_persons: list[str] = []
     person_role: str | None = None
     max_cert: str | None = None
+    watch_providers: list[int] = []
+    companies: list[int] = []
 
 
 def active(f: Filters) -> dict:
@@ -202,6 +204,47 @@ def facets():
         return rec.facets()
     except Exception as err:  # noqa: BLE001
         raise HTTPException(503, f"Film index not ready: run python ingest.py ({err})") from err
+
+
+@app.get("/api/watch-providers")
+def watch_providers(region: str = Query(default="TR", min_length=2, max_length=2)):
+    region = region.upper()
+    if not region.isascii() or not region.isalpha():
+        raise HTTPException(400, "Invalid country code")
+    if rec.web_status() != "ok":
+        raise HTTPException(503, "TMDB platform bilgisi şu anda alınamıyor.")
+    try:
+        providers = rec.tmdb_get(
+            "/watch/providers/movie",
+            watch_region=region,
+            language="tr-TR",
+        ).get("results", [])
+        return sorted(
+            providers,
+            key=lambda provider: (
+                provider.get("display_priority", 999),
+                str(provider.get("provider_name") or "").casefold(),
+            ),
+        )
+    except Exception as err:
+        logger.exception("TMDB movie-provider lookup failed for region %s", region)
+        raise HTTPException(502, "TMDB platform listesi alınamadı. Lütfen tekrar dene.") from err
+
+
+@app.get("/api/companies")
+def companies(q: str = Query(min_length=2, max_length=100)):
+    if rec.web_status() != "ok":
+        raise HTTPException(503, "TMDB stüdyo araması şu anda kullanılamıyor.")
+    try:
+        results = rec.tmdb_get("/search/company", query=q.strip()).get("results", [])
+        return [
+            {"id": company["id"], "name": company["name"], "logo_path": company.get("logo_path")}
+            for company in results[:20]
+            if company.get("id") and company.get("name")
+        ]
+    except Exception as err:
+        logger.exception("TMDB production-company search failed")
+        raise HTTPException(502, "TMDB stüdyo araması başarısız oldu.") from err
 
 
 @app.get("/api/now-showing")
@@ -445,6 +488,7 @@ def recommend(body: RecommendIn):
     soft, locked = active(body.filters), active(body.locked)
     filters = {**soft, **locked}
     target_count = body.count if body.fast_swap else max(3, body.count)
+    use_web = body.web or bool(filters.get("watch_providers") or filters.get("companies"))
 
     archetype, said = body.archetype, body.said
     latest_user_text = said.rsplit(" ; ", 1)[-1] if said else body.text
@@ -583,7 +627,7 @@ def recommend(body: RecommendIn):
 
         gather_args = (
             vec, filters, set(locked), exclude, target_count,
-            body.web,
+            use_web,
         )
         print(
             "[FILTERS] effective recommendation filters "
@@ -790,6 +834,7 @@ def recommend(body: RecommendIn):
                 else {}
             ),
         )
+        card["providers"] = pick.get("providers", [])
         relaxed_groups = pick.get("_relaxed_filters", [])
         labels = []
         if "runtime" in relaxed_groups and effective_filters.get("max_runtime"):

@@ -74,6 +74,31 @@ class FilterRelaxationTests(unittest.TestCase):
             ][:k]
         return search
 
+    def test_watch_provider_proxy_uses_tmdb_region_and_priority(self):
+        providers = [
+            {"provider_id": 8, "provider_name": "Netflix", "display_priority": 1},
+            {"provider_id": 119, "provider_name": "Prime Video", "display_priority": 2},
+        ]
+        with patch.object(rec, "web_status", return_value="ok"), patch.object(
+            rec, "tmdb_get", return_value={"results": providers}
+        ) as tmdb_get:
+            result = main.watch_providers("TR")
+
+        self.assertEqual(providers, result)
+        tmdb_get.assert_called_once_with(
+            "/watch/providers/movie", watch_region="TR", language="tr-TR"
+        )
+
+    def test_company_proxy_uses_tmdb_company_search(self):
+        companies = [{"id": 3, "name": "Pixar", "logo_path": "/pixar.png"}]
+        with patch.object(rec, "web_status", return_value="ok"), patch.object(
+            rec, "tmdb_get", return_value={"results": companies}
+        ) as tmdb_get:
+            result = main.companies("Pixar")
+
+        self.assertEqual(companies, result)
+        tmdb_get.assert_called_once_with("/search/company", query="Pixar")
+
     def test_sufficient_candidates_do_not_relax_filters(self):
         titles = [candidate("movie-1", genres="Science Fiction"),
                   candidate("movie-2", genres="Science Fiction")]

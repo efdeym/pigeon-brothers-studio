@@ -16,6 +16,7 @@ export interface Title {
   synopsis: string;
   overview: string;
   relaxed_filters?: string[];
+  providers?: string[];
   poster_slot: number;
   poster: string | null;
   source: "local" | "web";
@@ -65,6 +66,11 @@ export interface Filters {
   directors?: string[];
   person_role?: "cast" | "director";
   max_cert?: string;
+  watch_providers?: number[];
+  provider_names?: Record<string, string>;
+  companies?: number[];
+  company_names?: Record<string, string>;
+  providers?: string[];
 }
 
 export interface RecommendBody {
@@ -117,6 +123,19 @@ export interface Facets {
   countries: { code: string; name: string; count: number }[];
   genres: string[];
   years: { min: number; max: number };
+}
+
+export interface WatchProvider {
+  provider_id: number;
+  provider_name: string;
+  display_priority: number;
+  logo_path: string | null;
+}
+
+export interface ProductionCompany {
+  id: number;
+  name: string;
+  logo_path: string | null;
 }
 
 export interface Health {

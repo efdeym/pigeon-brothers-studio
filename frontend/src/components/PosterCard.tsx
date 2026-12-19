@@ -150,6 +150,18 @@ interface Buzz {
             : lang === "Turkish" ? "İzleyiciler ne diyor?" : "What do people say?"}
         </button>
       </div>}
+      {t.providers && t.providers.length > 0 && (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          <span className="text-[10px] text-cream/55">
+            {lang === "Turkish" ? "Platformlar:" : "Platforms:"}
+          </span>
+          {t.providers.map((provider) => (
+            <span key={provider} className="rounded-full border border-gold/50 bg-gold/10 px-2 py-0.5 text-[10px] text-gold">
+              {provider}
+            </span>
+          ))}
+        </div>
+      )}
       {buzz && !buzz.loading && (
         <div className="mt-2 rounded-sm border border-gold/30 bg-white/5 p-2 text-xs">
           {buzz.error ? (

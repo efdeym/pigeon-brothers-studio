@@ -544,6 +544,111 @@ class SearchSourceTests(unittest.TestCase):
         self.assertEqual(120, found[0]["vote_count"])
         self.assertEqual(14.0, found[0]["popularity"])
 
+    def test_platform_discovery_uses_region_or_providers_and_existing_filters(self):
+        movie = {
+            "id": 42,
+            "title": "Streaming Comedy",
+            "release_date": "2021-05-01",
+            "genre_ids": [35],
+            "origin_country": ["TR"],
+            "overview": "A sufficiently long overview for the platform filter test.",
+            "vote_average": 7.4,
+            "vote_count": 250,
+            "popularity": 22.0,
+        }
+
+        def tmdb_response(path, **params):
+            if path == "/discover/movie":
+                return {"results": [movie], "total_pages": 1}
+            if path == "/movie/42/watch/providers":
+                return {"results": {"TR": {"flatrate": [
+                    {"provider_id": 8, "provider_name": "Netflix"},
+                ]}}}
+            self.fail(f"Unexpected TMDB path: {path}")
+
+        filters = {
+            "watch_providers": [8, 119],
+            "countries": ["TR"],
+            "genres": ["Comedy"],
+            "min_year": 2020,
+            "max_year": 2022,
+        }
+        with patch.object(rec, "TMDB_API_KEY", "fake-key"), patch.object(
+            rec, "is_online", return_value=True
+        ), patch.object(rec, "_local_tmdb_ids", return_value={42}), patch.object(
+            rec, "genre_maps", return_value=({"comedy": 35}, {35: "Comedy"})
+        ), patch.object(rec, "tmdb_get", side_effect=tmdb_response) as request:
+            found, note = rec.web_pool(filters, set())
+
+        self.assertEqual("ok", note)
+        self.assertEqual(1, len(found))
+        discover = next(call for call in request.call_args_list if call.args[0] == "/discover/movie")
+        self.assertEqual("TR", discover.kwargs["watch_region"])
+        self.assertEqual("8|119", discover.kwargs["with_watch_providers"])
+        self.assertEqual("flatrate", discover.kwargs["with_watch_monetization_types"])
+        self.assertEqual("35", discover.kwargs["with_genres"])
+        self.assertEqual("2020-01-01", discover.kwargs["primary_release_date.gte"])
+        self.assertEqual("2022-12-31", discover.kwargs["primary_release_date.lte"])
+        self.assertEqual([8], found[0]["_matched_watch_provider_ids"])
+        self.assertEqual(["Netflix"], found[0]["providers"])
+
+    def test_company_discovery_uses_or_companies_and_verifies_production_company(self):
+        movie = {
+            "id": 43,
+            "title": "Studio Film",
+            "release_date": "2022-05-01",
+            "genre_ids": [18],
+            "overview": "A sufficiently long overview for the company filter test.",
+            "vote_average": 7.4,
+            "vote_count": 250,
+            "popularity": 22.0,
+        }
+
+        def tmdb_response(path, **params):
+            if path == "/discover/movie":
+                return {"results": [movie], "total_pages": 1}
+            if path == "/movie/43":
+                return {"production_companies": [{"id": 2, "name": "Pixar"}]}
+            self.fail(f"Unexpected TMDB path: {path}")
+
+        with patch.object(rec, "TMDB_API_KEY", "fake-key"), patch.object(
+            rec, "is_online", return_value=True
+        ), patch.object(rec, "_local_tmdb_ids", return_value={43}), patch.object(
+            rec, "genre_maps", return_value=({"drama": 18}, {18: "Drama"})
+        ), patch.object(rec, "tmdb_get", side_effect=tmdb_response) as request:
+            found, note = rec.web_pool({"companies": [2, 3]}, set())
+
+        self.assertEqual("ok", note)
+        self.assertEqual(1, len(found))
+        discover = next(call for call in request.call_args_list if call.args[0] == "/discover/movie")
+        self.assertEqual("2|3", discover.kwargs["with_companies"])
+        self.assertEqual([2], found[0]["_matched_company_ids"])
+
+    def test_platform_filter_skips_unverified_local_results_and_uses_discovery(self):
+        local = candidate("movie-42")
+        discovered = candidate("movie-42", source="web")
+        discovered.update({
+            "_matched_watch_provider_ids": [8],
+            "_matched_company_ids": [],
+            "providers": ["Netflix"],
+        })
+        catalog = self.local_index(local)
+        with patch.object(rec, "index", return_value=catalog), patch.object(
+            rec, "search", return_value=[local]
+        ), patch.object(
+            rec, "web_ranked", return_value=([discovered], "ok")
+        ) as discovery:
+            found, _, used_web, note = rec.gather(
+                [0.0], {"watch_providers": [8]}, set(), set(),
+                need=1, use_web=True,
+            )
+
+        self.assertEqual("ok", note)
+        self.assertTrue(used_web)
+        self.assertEqual(["movie-42"], [item["id"] for item in found])
+        self.assertEqual(["Netflix"], found[0]["providers"])
+        discovery.assert_called_once()
+
     def test_holiday_theme_skips_web_when_local_results_are_sufficient(self):
         local = [candidate("local-1"), candidate("local-2")]
         with patch.object(rec, "search", return_value=local), patch.object(

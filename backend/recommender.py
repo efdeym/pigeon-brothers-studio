@@ -99,6 +99,8 @@ HARD = {
     "arthouse",
     "min_rating",
     "max_runtime",
+    "watch_providers",
+    "companies",
 }
 
 # Filters are only relaxed after an explicit user choice.
@@ -1227,6 +1229,47 @@ def _web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
         return [], "no_local_index"
     try:
         by_name, by_id = genre_maps()
+        selected_countries = _selected_countries(f)
+        selected_provider_ids = {int(provider_id) for provider_id in f.get("watch_providers", [])}
+        selected_company_ids = {int(company_id) for company_id in f.get("companies", [])}
+        watch_region = (selected_countries or ["TR"])[0]
+
+        def verify_discovery_filters(movie_id: int, movie: dict) -> dict | None:
+            metadata = {
+                "_matched_watch_provider_ids": [],
+                "_matched_company_ids": [],
+                "providers": [],
+            }
+            if selected_provider_ids:
+                region_data = tmdb_get(
+                    f"/movie/{movie_id}/watch/providers"
+                ).get("results", {}).get(watch_region, {})
+                matched_providers = [
+                    provider for provider in region_data.get("flatrate", [])
+                    if provider.get("provider_id") in selected_provider_ids
+                ]
+                if not matched_providers:
+                    return None
+                metadata["_matched_watch_provider_ids"] = [
+                    provider["provider_id"] for provider in matched_providers
+                ]
+                metadata["providers"] = [
+                    provider["provider_name"] for provider in matched_providers
+                    if provider.get("provider_name")
+                ]
+            if selected_company_ids:
+                details = movie
+                if not details.get("production_companies"):
+                    details = tmdb_get(f"/movie/{movie_id}")
+                matched_company_ids = [
+                    company["id"] for company in details.get("production_companies", [])
+                    if company.get("id") in selected_company_ids
+                ]
+                if not matched_company_ids:
+                    return None
+                metadata["_matched_company_ids"] = matched_company_ids
+            return metadata
+
         if f.get("movie_query"):
             out = []
             for movie_id in f.get("include_movie_ids", []):
@@ -1274,6 +1317,10 @@ def _web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
                     "cert": "",
                     "source": "web",
                 }
+                discovery_metadata = verify_discovery_filters(int(movie_id), movie)
+                if discovery_metadata is None:
+                    continue
+                candidate.update(discovery_metadata)
                 if candidate["id"] not in exclude and passes(candidate, f):
                     out.append(candidate)
             return out, "ok"
@@ -1282,7 +1329,6 @@ def _web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
             for name in f.get("exclude_collections", [])
             for movie_id in _collection_movie_ids(name)
         }
-        selected_countries = _selected_countries(f)
         excluded_people = {norm_text(p) for p in f.get("exclude_people", []) if norm_text(p)}
         p: dict = {"sort_by": "vote_count.desc", "include_adult": "false",
                    "vote_count.gte": 10 if selected_countries else 30}
@@ -1293,6 +1339,18 @@ def _web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
                 "vote_count.gte": ARTHOUSE_MIN_VOTES,
                 "vote_count.lte": ARTHOUSE_MAX_VOTES,
             })
+        if selected_provider_ids:
+            p.update({
+                "watch_region": watch_region,
+                "with_watch_providers": "|".join(
+                    str(provider_id) for provider_id in sorted(selected_provider_ids)
+                ),
+                "with_watch_monetization_types": "flatrate",
+            })
+        if selected_company_ids:
+            p["with_companies"] = "|".join(
+                str(company_id) for company_id in sorted(selected_company_ids)
+            )
         if selected_countries:
             p["with_origin_country"] = "|".join(selected_countries)
         if f.get("min_year"):
@@ -1529,6 +1587,9 @@ def _web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
                     or float(m.get("vote_average") or 0) < ARTHOUSE_MIN_RATING
                 ):
                     continue
+                discovery_metadata = verify_discovery_filters(int(m["id"]), m)
+                if discovery_metadata is None:
+                    continue
                 movie_countries = movie_countries or selected_countries
                 out.append({
                     "id": cid, "tmdb_id": m["id"], "title": m.get("title", ""), "year": int(date[:4]),
@@ -1544,6 +1605,7 @@ def _web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
                         theme for theme in ("yilbasi", "superkahraman", "halloween")
                         if theme in required_themes
                     ],
+                    **discovery_metadata,
                 })
             if len(out) >= 3:
                 break
@@ -1987,6 +2049,14 @@ def passes(
     web = m.get("source") == "web"
     if m.get("type") == "tv":  # films only
         return False
+    if f.get("watch_providers") and not (
+        set(f["watch_providers"]) & set(m.get("_matched_watch_provider_ids", []))
+    ):
+        return False
+    if f.get("companies") and not (
+        set(f["companies"]) & set(m.get("_matched_company_ids", []))
+    ):
+        return False
     tmdb_id = _finite_number(m.get("tmdb_id"))
     requested_movie_ids = {
         int(movie_id) for movie_id in f.get("include_movie_ids", [])
@@ -2413,10 +2483,15 @@ def gather(
         local = search(vec, f, exclude, k, excluded_movies=excluded_movies)
     else:
         local = search(vec, f, exclude, k)
+    discovery_filters = bool(f.get("watch_providers") or f.get("companies"))
+    if discovery_filters:
+        local = []
     if f.get("arthouse"):
         local = sorted(local, key=lambda movie: _arthouse_rank_key(movie, auteur_directors))
     cands = local
-    should_search_web = use_web and _wants_web(f, local, need)
+    should_search_web = use_web and (
+        discovery_filters or _wants_web(f, local, need)
+    )
     if should_search_web:
         pool, note = web_ranked(vec, f, exclude | {c["id"] for c in local})
         ix = index()
@@ -2431,12 +2506,19 @@ def gather(
                 if not any(same_movie(web_movie, excluded) for excluded in excluded_movies):
                     web_candidates.append(web_movie)
                 continue
-            if (local_movie is None or not passes(local_movie, f)
+            local_filters = {
+                key: value for key, value in f.items()
+                if key not in {"watch_providers", "companies"}
+            }
+            if (local_movie is None or not passes(local_movie, local_filters)
                     or any(same_movie(local_movie, excluded) for excluded in excluded_movies)):
                 continue
             web_candidates.append({
                 **local_movie,
                 "score": web_movie.get("score", 0.0),
+                "_matched_watch_provider_ids": web_movie.get("_matched_watch_provider_ids", []),
+                "_matched_company_ids": web_movie.get("_matched_company_ids", []),
+                "providers": web_movie.get("providers", []),
             })
         web_used_for_ranking = bool(web_candidates)
         merged = {c["id"]: c for c in local + web_candidates}

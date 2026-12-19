@@ -20,7 +20,7 @@ import {
 } from "./api";
 import { ASSETS } from "./config/assets";
 import { useCinemaAudio } from "./hooks/useCinemaAudio";
-import type { Base, ChatSummary, Chip, Facets, Filters, Health, RecommendResponse, Title } from "./types";
+import type { Base, ChatSummary, Chip, Facets, Filters, Health, ProductionCompany, RecommendResponse, Title, WatchProvider } from "./types";
 import AIPanel from "./components/AIPanel";
 import ControlBar from "./components/ControlBar";
 import Curtains from "./components/Curtains";
@@ -225,6 +225,7 @@ type SessionData = {
   archetype: string;
   lastTaste: string;
   lastRun: LastRun | null;
+  filterSections?: Record<string, boolean>;
 };
 
 function loadSession(): SessionData | null {
@@ -267,6 +268,9 @@ export default function App() {
   const [thinking, setThinking] = useState(false);
   const [input, setInput] = useState(restoredSession?.input ?? "");
   const [filters, setFilters] = useState<Filters>(restoredSession?.filters ?? {});
+  const [filterSections, setFilterSections] = useState<Record<string, boolean>>(
+    restoredSession?.filterSections ?? {},
+  );
   const [count, setCount] = useState(restoredSession?.count ?? 3);
   const [web, setWeb] = useState(restoredSession?.web ?? true);
   const [facets, setFacets] = useState<Facets | null>(null);
@@ -379,6 +383,38 @@ export default function App() {
   syncFilters(next);
 };
 
+const setProviderSelection = (providers: WatchProvider[]) => {
+  const next = { ...filters };
+  if (providers.length) {
+    next.watch_providers = providers.map((provider) => provider.provider_id);
+    next.provider_names = Object.fromEntries(
+      providers.map((provider) => [provider.provider_id, provider.provider_name]),
+    );
+  } else {
+    delete next.watch_providers;
+    delete next.provider_names;
+  }
+  syncFilters(next);
+};
+
+const setCompanySelection = (companies: ProductionCompany[]) => {
+  const next = { ...filters };
+  if (companies.length) {
+    next.companies = companies.map((company) => company.id);
+    next.company_names = Object.fromEntries(
+      companies.map((company) => [company.id, company.name]),
+    );
+  } else {
+    delete next.companies;
+    delete next.company_names;
+  }
+  syncFilters(next);
+};
+
+const toggleFilterSection = (section: string) => {
+  setFilterSections((previous) => ({ ...previous, [section]: !previous[section] }));
+};
+
 const setYears = (a?: number, b?: number) => {
   const next = { ...filters };
 
@@ -431,6 +467,18 @@ const setYears = (a?: number, b?: number) => {
         choices.push({
           id: `relax:genre:${encodeURIComponent(genre)}`,
           label: tr(`Remove selected genre: ${genre}`, `Seçilen türü kaldır: ${genre}`),
+        });
+      }
+      if (filters.watch_providers?.length) {
+        choices.push({
+          id: "relax:platform",
+          label: tr("Remove platform filter", "Platform filtresini kaldır"),
+        });
+      }
+      if (filters.companies?.length) {
+        choices.push({
+          id: "relax:studio",
+          label: tr("Remove studio filter", "Stüdyo filtresini kaldır"),
         });
       }
       return choices;
@@ -538,7 +586,12 @@ const setYears = (a?: number, b?: number) => {
       const fl = describeFilters(effectiveFilters, langRef.current === "Turkish");
       return {
         text: [
-          tr("No film matches all your filters.", "Filtrelerinin hepsine uyan film bulamadım."),
+          effectiveFilters.watch_providers?.length || effectiveFilters.companies?.length
+            ? tr(
+              "No films match the selected platform/studio and the other filters. Which filter would you like to loosen?",
+              "Seçili platform/stüdyo ve diğer filtrelerle eşleşen film bulamadım. Hangi filtreyi gevşetmek istersin?",
+            )
+            : tr("No film matches all your filters.", "Filtrelerinin hepsine uyan film bulamadım."),
           fl && tr(`Active filters: ${fl}.`, `Etkin filtreler: ${fl}.`),
           why,
           exclusionWarning,
@@ -562,6 +615,7 @@ const setYears = (a?: number, b?: number) => {
       chatState: chatState.current, flow: flowRef.current,
       archetype: archetype.current, lastTaste: lastTaste.current,
       lastRun: lastRun.current,
+      filterSections,
     };
     try {
       sessionStorage.setItem(SESSION_KEY, JSON.stringify(snapshot));
@@ -600,7 +654,7 @@ const setYears = (a?: number, b?: number) => {
         setSaveError(errText(e));
       }
     });
-  }, [activeChatId, items, filters, count, web, model, lang, stage, turns, input, disliked, busy, busyId]);
+  }, [activeChatId, items, filters, filterSections, count, web, model, lang, stage, turns, input, disliked, busy, busyId]);
 
   // ---- effects ----
   useEffect(() => {
@@ -872,6 +926,10 @@ const setYears = (a?: number, b?: number) => {
           delete nextFilters.genres;
           delete nextFilters.genres_all;
         }
+      } else if (c.id === "relax:platform") {
+        delete nextFilters.watch_providers;
+      } else if (c.id === "relax:studio") {
+        delete nextFilters.companies;
       }
       syncFilters(nextFilters);
       void run(lr.base, nextFilters, lr.said, nextFilters);
@@ -927,6 +985,7 @@ const setYears = (a?: number, b?: number) => {
     setActiveChatId(chatId);
     setItems(hideNoMatchAlongsideResults(data.items));
     setFilters(data.filters);
+    setFilterSections(data.filterSections ?? {});
     setCount(data.count);
     setWeb(data.web);
     setModel(data.model);
@@ -1026,6 +1085,7 @@ const handleDeleteChat = async (chatId: string) => {
     setLangState("English");
     setItems([]);
     setFilters({});
+    setFilterSections({});
     shown.current = new Set();
     chatState.current = {};
     lastRun.current = null;
@@ -1284,6 +1344,19 @@ onDelete={(id) => void handleDeleteChat(id)}
                     return (
                       <div className="space-y-4">
                         {it.data.intro && <Bubble who="bot">{it.data.intro}</Bubble>}
+                        {[...it.data.picks, ...(it.data.closest_picks ?? [])]
+                          .some((pick) => (pick.providers?.length ?? 0) > 0) && (
+                          <div className="space-y-1 rounded-sm border border-amber/50 bg-amber/10 p-2">
+                        <p className="text-center text-xs text-amber">
+                          {resultLang === "Turkish"
+                            ? "Platform bilgisi değişebilir; bu film artık bu platformda olmayabilir."
+                            : "Platform information may change; this film may no longer be on this platform."}
+                        </p>
+                        <p className="text-center text-[10px] text-cream/55">
+                          {resultLang === "Turkish" ? "Platform verileri: JustWatch" : "Platform data: JustWatch"}
+                        </p>
+                          </div>
+                        )}
                         <Ticket ticket={it.data.ticket} archetype={it.data.archetype} lang={resultLang} />
                         {it.data.picks.length > 0 && (
                           <div className="grid gap-4 [grid-template-columns:repeat(auto-fill,minmax(250px,1fr))]">
@@ -1391,7 +1464,12 @@ onDelete={(id) => void handleDeleteChat(id)}
             web={web}
             setWeb={setWeb}
             setFilter={setFilter}
+            setProviderSelection={setProviderSelection}
+            setCompanySelection={setCompanySelection}
             setYears={setYears}
+            lang={lang}
+            openSections={filterSections}
+            onToggleSection={toggleFilterSection}
             clear={() => syncFilters({})}
             onQuickPick={quickPick}
             disabled={busy}
