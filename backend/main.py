@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 import chat
 import db
+import easter_eggs
 import recommender as rec
 import vibes
 from config import EMBED_MODEL, KEEP_ALIVE, OMDB_API_KEY
@@ -128,6 +129,19 @@ class ChatIn(BaseModel):
     flow: str = "normal"           # normal | undecided
     lang: str = ""
     ui_filters: Filters = Filters()
+
+
+class EasterEggMatchIn(BaseModel):
+    text: str
+    lang: str = "English"
+
+
+class EasterEggRecommendIn(BaseModel):
+    egg_id: str
+    filters: Filters = Filters()
+    exclude_ids: list[str] = []
+    count: int = 3
+    lang: str = "English"
 
 
 class LocalizeIn(BaseModel):
@@ -452,6 +466,50 @@ def chat_endpoint(body: ChatIn):
             "I couldn't process that chat message. Please try again."
         )
         raise HTTPException(500, detail) from None
+
+
+@app.post("/api/easter-egg/match")
+def match_easter_egg(body: EasterEggMatchIn):
+    egg = easter_eggs.match_easter_egg(body.text)
+    if not egg:
+        return {"matched": False}
+    lang = body.lang if body.lang in {"English", "Turkish"} else "English"
+    return {
+        "matched": True,
+        "id": egg["id"],
+        "message": egg["message"][lang],
+    }
+
+
+@app.post("/api/easter-egg/recommend")
+def recommend_easter_egg(body: EasterEggRecommendIn):
+    lang = body.lang if body.lang in {"English", "Turkish"} else "English"
+    if not 1 <= body.count <= 3:
+        raise HTTPException(422, "Hidden-door recommendation count must be between 1 and 3.")
+    try:
+        return easter_eggs.recommendations(
+            body.egg_id,
+            active(body.filters),
+            set(body.exclude_ids) | db.excluded_ids(),
+            body.count,
+            lang,
+        )
+    except easter_eggs.EasterEggLookupError as err:
+        logger.warning("Hidden-door recommendation lookup failed: %s", err)
+        detail = (
+            "Gizli kapı şu anda film arşivine ulaşamıyor. Lütfen tekrar dene."
+            if lang == "Turkish" else
+            "The hidden door can't reach the film archive right now. Please try again."
+        )
+        raise HTTPException(503, detail) from err
+    except Exception as err:
+        logger.exception("Hidden-door recommendation failed")
+        detail = (
+            "Gizli kapıdaki film önerileri yüklenemedi. Lütfen tekrar dene."
+            if lang == "Turkish" else
+            "The hidden-door recommendations couldn't be loaded. Please try again."
+        )
+        raise HTTPException(502, detail) from err
 
 
 @app.post("/api/localize")

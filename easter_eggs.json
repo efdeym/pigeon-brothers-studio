@@ -1,0 +1,185 @@
+[
+  {
+    "id": "hitchhikers-42",
+    "triggers": ["42"],
+    "match": "exact",
+    "targets": [{ "type": "film", "name": "The Hitchhiker's Guide to the Galaxy" }],
+    "message": {
+      "Turkish": "🥚 Gizli bir kapı buldun! Cevap 42; sinema salonunun sorusu ise patlamış mısır mı?",
+      "English": "🥚 You found a hidden door! The answer is 42; the cinema's question is: extra popcorn?"
+    }
+  },
+  {
+    "id": "hitchhikers-answer",
+    "triggers": ["The answer to the ultimate question of life, the universe, and everything"],
+    "match": "contains",
+    "targets": [{ "type": "film", "name": "The Hitchhiker's Guide to the Galaxy" }],
+    "message": {
+      "Turkish": "🥚 Gizli bir kapı buldun! Cevap 42; sinema salonunun sorusu ise patlamış mısır mı?",
+      "English": "🥚 You found a hidden door! The answer is 42; the cinema's question is: extra popcorn?"
+    }
+  },
+  {
+    "id": "spider-man",
+    "triggers": ["With great power comes great responsibility."],
+    "match": "contains",
+    "targets": [{ "type": "series", "name": "Spider-Man" }],
+    "message": {
+      "Turkish": "🕸️ Büyük güç, büyük sorumluluk… ve üç güzel film seçme hakkı getirir!",
+      "English": "🕸️ With great power comes great responsibility... and three great movie picks!"
+    }
+  },
+  {
+    "id": "the-matrix",
+    "triggers": ["Red pill or blue pill?"],
+    "match": "contains",
+    "targets": [{ "type": "series", "name": "The Matrix" }],
+    "message": {
+      "Turkish": "💊 Kırmızı hapı seçtin. Gerçeklik birazdan film önerilerine dönüşecek.",
+      "English": "💊 You took the red pill. Reality is about to turn into movie recommendations."
+    }
+  },
+  {
+    "id": "james-bond-007",
+    "triggers": ["007"],
+    "match": "exact",
+    "targets": [{ "type": "series", "name": "James Bond" }],
+    "message": {
+      "Turkish": "🕶️ Gizli görev alındı: üç Bond filmi. Martini isteğe bağlı.",
+      "English": "🕶️ Mission accepted: three Bond films. The martini is optional."
+    }
+  },
+  {
+    "id": "101-double-feature",
+    "triggers": ["101"],
+    "match": "exact",
+    "targets": [
+      { "type": "series", "name": "The Matrix" },
+      { "type": "film", "name": "101 Dalmatians" }
+    ],
+    "message": {
+      "Turkish": "🥚 101! Matrix mi, benekli dostlar mı? Kapı da karar veremedi; ikisinden de kartlar geliyor.",
+      "English": "🥚 101! The Matrix or the spotted pups? The door couldn't decide either, so here are cards from both."
+    }
+  },
+  {
+    "id": "pixar-a113",
+    "triggers": ["A113"],
+    "match": "exact",
+    "targets": [{ "type": "studio", "name": "Pixar" }],
+    "message": {
+      "Turkish": "🎨 A113 bulundu! Pixar'ın gizli tabelasından üç film seçkisi çıktı.",
+      "English": "🎨 A113 spotted! Three Pixar picks just rolled out of the hidden studio door."
+    }
+  },
+  {
+    "id": "marvel-stan-lee",
+    "triggers": ["Stan Lee"],
+    "match": "contains",
+    "targets": [{ "type": "studio", "name": "Marvel Studios" }],
+    "message": {
+      "Turkish": "🎬 Bir Stan Lee selamı yakaladık! MCU'dan üç film, cameo'suz olmaz.",
+      "English": "🎬 A Stan Lee cameo spotted! Here are three MCU films—cameo not guaranteed."
+    }
+  },
+  {
+    "id": "marvel-cameo",
+    "triggers": ["Cameo"],
+    "match": "exact",
+    "targets": [{ "type": "studio", "name": "Marvel Studios" }],
+    "message": {
+      "Turkish": "🎬 Bir cameo sinyali yakaladık! MCU'dan üç film, cameo'suz olmaz.",
+      "English": "🎬 A cameo signal! Here are three MCU films—cameo not guaranteed."
+    }
+  },
+  {
+    "id": "harry-potter-platform",
+    "triggers": ["Platform 9¾", "platform 9 3/4", "9 3/4"],
+    "match": "contains",
+    "targets": [{ "type": "series", "name": "Harry Potter" }],
+    "message": {
+      "Turkish": "🚂 Peron bulundu! Hogwarts ekspresi üç Harry Potter filmiyle kalkıyor.",
+      "English": "🚂 Platform found! The Hogwarts Express is leaving with three Harry Potter films."
+    }
+  },
+  {
+    "id": "fight-club",
+    "triggers": ["The first rule of Fight Club..."],
+    "match": "contains",
+    "targets": [{ "type": "film", "name": "Fight Club" }],
+    "message": {
+      "Turkish": "🤫 İlk kuralı biliyorsun. İkinci kuralı da biliyorsun. Şimdi filmi izleyebilirsin.",
+      "English": "🤫 You know the first rule. You know the second rule. Now you can watch the film."
+    }
+  },
+  {
+    "id": "batman",
+    "triggers": ["Because I'm Batman."],
+    "match": "contains",
+    "targets": [{ "type": "series", "name": "Batman" }],
+    "message": {
+      "Turkish": "🦇 Çünkü ben Batman'im. Ve bu gece Gotham'dan üç film önerim var.",
+      "English": "🦇 Because I'm Batman. And I have three Gotham-sized movie picks for you."
+    }
+  },
+  {
+    "id": "the-shining",
+    "triggers": ["Here's Johnny!"],
+    "match": "contains",
+    "targets": [{ "type": "film", "name": "The Shining" }],
+    "message": {
+      "Turkish": "🚪 Kapıyı kırmana gerek yok—The Shining için gizli bir kart açıldı.",
+      "English": "🚪 No need to break the door—your hidden card for The Shining is here."
+    }
+  },
+  {
+    "id": "star-wars",
+    "triggers": ["May the Force be with you."],
+    "match": "contains",
+    "targets": [{ "type": "series", "name": "Star Wars" }],
+    "message": {
+      "Turkish": "✨ Güç seninle olsun; patlamış mısır da yanında. İşte üç Star Wars filmi.",
+      "English": "✨ May the Force—and the popcorn—be with you. Here are three Star Wars films."
+    }
+  },
+  {
+    "id": "lord-of-the-rings",
+    "triggers": ["My precious."],
+    "match": "contains",
+    "targets": [{ "type": "series", "name": "The Lord of the Rings" }],
+    "message": {
+      "Turkish": "💍 Kıymetlimisss… üç Orta Dünya filmi seni bekliyor.",
+      "English": "💍 My precious... three Middle-earth films are waiting for you."
+    }
+  },
+  {
+    "id": "star-trek",
+    "triggers": ["Live long and prosper."],
+    "match": "contains",
+    "targets": [{ "type": "series", "name": "Star Trek" }],
+    "message": {
+      "Turkish": "🖖 Uzun yaşa ve başarılı ol—bu üç Star Trek filmiyle başla.",
+      "English": "🖖 Live long and prosper—starting with these three Star Trek films."
+    }
+  },
+  {
+    "id": "quentin-tarantino-feet",
+    "triggers": ["Ayak"],
+    "match": "exact",
+    "targets": [{ "type": "director", "name": "Quentin Tarantino" }],
+    "message": {
+      "Turkish": "👣 Ayak izleri Tarantino'nun film arşivine çıkıyor. Üç seçim hazır.",
+      "English": "👣 Those footsteps lead to Tarantino's filmography. Here are three picks."
+    }
+  },
+  {
+    "id": "terminator",
+    "triggers": ["Hasta la vista, baby."],
+    "match": "contains",
+    "targets": [{ "type": "series", "name": "Terminator" }],
+    "message": {
+      "Turkish": "🤖 Hasta la vista, sıradan öneriler! Terminator serisinden üç film geliyor.",
+      "English": "🤖 Hasta la vista, ordinary recommendations! Three Terminator films incoming."
+    }
+  }
+]

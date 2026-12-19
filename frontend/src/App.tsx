@@ -17,6 +17,8 @@ import {
   localizePicks,
   sendChat,
   sendFeedback,
+  matchEasterEgg,
+  recommendEasterEgg,
 } from "./api";
 import { ASSETS } from "./config/assets";
 import { useCinemaAudio } from "./hooks/useCinemaAudio";
@@ -46,6 +48,7 @@ type LastRun = {
   said: string;
   locked: Filters;
   lang?: Lang;
+  eggId?: string;
 };
 type ItemBody =
   | { kind: "bot"; text: string; chips?: Chip[]; noMatch?: boolean }
@@ -892,6 +895,60 @@ const setYears = (a?: number, b?: number) => {
     void run({ mode: "mood", text: lastTaste.current || DEFAULT_TASTE }, {}, "");
   };
   // ---- chat (instant: fixed questions, no LLM) ----
+  const runEasterEgg = async (eggId: string) => {
+    const resultLang = langRef.current;
+    lastRun.current = {
+      base: { mode: "mood", text: "" },
+      soft: filters,
+      said: "",
+      locked: filters,
+      lang: resultLang,
+      eggId,
+    };
+    setPhase("popcorn");
+    setThinking(false);
+    audio.loop("popcorn", true);
+    try {
+      const data = await recommendEasterEgg({
+        egg_id: eggId,
+        filters,
+        exclude_ids: [...shown.current],
+        count: 3,
+        lang: resultLang,
+      });
+      audio.loop("popcorn", false);
+      if (!data.picks.length) {
+        setPhase(null);
+        setStage("refine");
+        note(resultLang === "Turkish"
+          ? "Bu gizli seçkide seçili filtrelerine ve izleme geçmişine uyan film bulamadım."
+          : "I couldn't find a film in this hidden collection that matches your selected filters and viewing history.",
+          undefined, true);
+        return;
+      }
+
+      setPhase("emblem");
+      audio.play("drumroll");
+      await sleep(600);
+      data.picks.forEach((pick) => shown.current.add(pick.id));
+      setStage("refine");
+      setPhase(null);
+      audio.play("coo", 2000);
+      window.setTimeout(() => audio.play("ticketTear"), 450);
+      push({ kind: "results", data, lang: resultLang });
+      if (data.picks.length < 3) {
+        note(resultLang === "Turkish"
+          ? `Filtrelerin ve izleme geçmişin nedeniyle bu gizli seçkiden yalnızca ${data.picks.length} film bulabildim.`
+          : `Your filters and viewing history left only ${data.picks.length} film(s) in this hidden collection.`);
+      }
+    } catch (error) {
+      audio.loop("popcorn", false);
+      setPhase(null);
+      setStage("refine");
+      note(errText(error));
+    }
+  };
+
   const chatCall = async (action: "start" | "answer" | "refine" | "pick", text = "", chipId = "") => {
     setThinking(true);
     try {
@@ -971,15 +1028,32 @@ const setYears = (a?: number, b?: number) => {
       langRef.current = nextLang;
       setLangState(nextLang);
     }
-    userSay(t);
-    if (stageRef.current === "refine") void chatCall("refine", t, chip?.id ?? "");
-    else if (stageRef.current === "interview") void chatCall("answer", t, chip?.id ?? "");
-    else {
-      flowRef.current = "normal";
-      chatState.current = initialChatState("normal");
-      setStage("interview");
-      void chatCall("start", t);
-    }
+    setThinking(true);
+    void (async () => {
+      let match;
+      try {
+        match = await matchEasterEgg(t, langRef.current);
+      } catch (error) {
+        console.error("Could not check the hidden cinema door", error);
+      }
+
+      userSay(t);
+      if (match?.matched && match.id && match.message) {
+        push({ kind: "bot", text: match.message });
+        await runEasterEgg(match.id);
+        return;
+      }
+
+      setThinking(false);
+      if (stageRef.current === "refine") void chatCall("refine", t, chip?.id ?? "");
+      else if (stageRef.current === "interview") void chatCall("answer", t, chip?.id ?? "");
+      else {
+        flowRef.current = "normal";
+        chatState.current = initialChatState("normal");
+        setStage("interview");
+        void chatCall("start", t);
+      }
+    })();
   };
 
   const onChip = (c: Chip) => {
@@ -1227,19 +1301,27 @@ const handleDeleteChat = async (chatId: string) => {
     try {
       await sendFeedback({ title_id: t.id, title: t.title, action, card: t });
       shown.current.add(t.id);
-           const data = await recommend({
-        ...lr.base,
-        said: lr.said,
-        filters: lr.soft,
-        locked: lr.locked,
-        exclude_ids: [...shown.current],
-        count: 1,
-        lang: lr.lang ?? langRef.current,
-        model: model || undefined,
-        web,
-        archetype: archetype.current,
-        fast_swap: true,
-      });
+           const data = lr.eggId
+             ? await recommendEasterEgg({
+               egg_id: lr.eggId,
+               filters: { ...lr.soft, ...lr.locked },
+               exclude_ids: [...shown.current],
+               count: 1,
+               lang: lr.lang ?? langRef.current,
+             })
+             : await recommend({
+               ...lr.base,
+               said: lr.said,
+               filters: lr.soft,
+               locked: lr.locked,
+               exclude_ids: [...shown.current],
+               count: 1,
+               lang: lr.lang ?? langRef.current,
+               model: model || undefined,
+               web,
+               archetype: archetype.current,
+               fast_swap: true,
+             });
       const fresh = data.picks[0] ?? data.closest_picks?.[0];
       if (!fresh) throw new Error("No replacement film matched the active filters.");
       shown.current.add(fresh.id);

@@ -12,6 +12,8 @@ import type {
   ChatSaveBody,
   ChatRenameBody,
   ChatTitleBody,
+  EasterEggMatch,
+  Filters,
   WatchProvider,
   ProductionCompany,
 } from "./types";
@@ -58,6 +60,15 @@ const post = (body: unknown): RequestInit => ({
 const q = (s: string) => encodeURIComponent(s);
 
 export const recommend = (b: RecommendBody) => call<RecommendResponse>("/api/recommend", post(b));
+export const matchEasterEgg = (text: string, lang: string) =>
+  call<EasterEggMatch>("/api/easter-egg/match", post({ text, lang }));
+export const recommendEasterEgg = (b: {
+  egg_id: string;
+  filters: Filters;
+  exclude_ids: string[];
+  count: number;
+  lang: string;
+}) => call<RecommendResponse>("/api/easter-egg/recommend", post(b));
 export const localizePicks = (picks: Title[], model?: string) =>
   call<{ picks: Title[] }>("/api/localize", post({ picks, lang: "Turkish", model }))
     .then((result) => result.picks);

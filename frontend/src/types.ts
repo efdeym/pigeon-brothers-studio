@@ -40,6 +40,12 @@ export interface RecommendResponse {
   ticket: Ticket;
 }
 
+export interface EasterEggMatch {
+  matched: boolean;
+  id?: string;
+  message?: string;
+}
+
 export interface Filters {
   max_runtime?: number;
   min_year?: number;

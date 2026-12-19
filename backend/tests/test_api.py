@@ -43,6 +43,53 @@ class TestFilmAPI(unittest.TestCase):
         )
         self.assertFalse(_candidate_source_allowed(web_pick, {}, True))
 
+    def test_easter_egg_match_endpoint_returns_localized_hidden_door_message(self):
+        response = self.client.post(
+            "/api/easter-egg/match",
+            json={"text": "101", "lang": "Turkish"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertTrue(body["matched"])
+        self.assertEqual("101-double-feature", body["id"])
+        self.assertIn("benekli", body["message"])
+
+    def test_easter_egg_match_endpoint_leaves_normal_text_unmatched(self):
+        response = self.client.post(
+            "/api/easter-egg/match",
+            json={"text": "bu akşam 007 gibi bir film", "lang": "Turkish"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual({"matched": False}, response.json())
+
+    def test_easter_egg_recommendations_keep_panel_and_watched_exclusions(self):
+        from unittest.mock import patch
+
+        with patch("main.easter_eggs.recommendations", return_value={"picks": []}) as lookup, patch(
+            "main.db.excluded_ids", return_value={"movie-7"}
+        ):
+            response = self.client.post(
+                "/api/easter-egg/recommend",
+                json={
+                    "egg_id": "the-matrix",
+                    "filters": {"exclude_genres": ["Horror"]},
+                    "exclude_ids": ["movie-8"],
+                    "count": 3,
+                    "lang": "English",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        lookup.assert_called_once_with(
+            "the-matrix",
+            {"exclude_genres": ["Horror"]},
+            {"movie-7", "movie-8"},
+            3,
+            "English",
+        )
+
     def test_now_showing_uses_region_and_selected_genre_filters(self):
         from unittest.mock import patch
 
