@@ -832,6 +832,97 @@ class ChatFilterTests(unittest.TestCase):
         self.assertEqual(["movie-1"], result["exclude_ids"])
         self.assertTrue(any("films like Amelie" in mood for mood in result["state"]["moods"]))
 
+    def test_action_favorite_uses_tmdb_genres_for_why_chips_and_records_choice(self):
+        title = {"id": "movie-123", "title": "Iron Man"}
+        profile = {
+            "id": "movie-123",
+            "title": "Iron Man",
+            "year": 2008,
+            "genres": ["Action", "Science Fiction"],
+            "keywords": ["superhero", "technology"],
+            "overview": "A technology entrepreneur builds an armored suit.",
+        }
+        with patch.object(chat.rec, "facets", return_value={"genres": GENRES}), patch.object(
+            chat.rec, "titles_search", return_value=[title]
+        ), patch.object(
+            chat.rec, "favorite_movie_profile", return_value=profile
+        ):
+            first = chat.run("start", "", "", {}, "English", {}, "undecided")
+            loved = chat.run(
+                "answer", "Iron Man", "", first["state"], "English", {}, "undecided"
+            )
+            labels = {chip["label"] for chip in loved["chips"]}
+            self.assertIn("💥 Action scenes", labels)
+            self.assertIn("🦸 The hero's charisma", labels)
+            self.assertIn("✨ Visual effects", labels)
+            self.assertIn("🤖 Technology", labels)
+            self.assertIn("🤷 Doesn't matter", labels)
+            self.assertIn("🎲 Choose for me", labels)
+
+            selected = chat.run(
+                "answer",
+                "💥 Action scenes",
+                "why:action-scenes",
+                loved["state"],
+                "English",
+                {},
+                "undecided",
+            )
+        self.assertIn(
+            "action scenes, stunts, and fight choreography",
+            selected["taste"],
+        )
+
+    def test_unknown_favorite_genre_keeps_general_why_options(self):
+        title = {"id": "movie-unknown", "title": "Uncatalogued"}
+        profile = {
+            "id": "movie-unknown",
+            "title": "Uncatalogued",
+            "year": None,
+            "genres": [],
+            "keywords": [],
+            "overview": "",
+        }
+        with patch.object(chat.rec, "facets", return_value={"genres": GENRES}), patch.object(
+            chat.rec, "titles_search", return_value=[title]
+        ), patch.object(
+            chat.rec, "favorite_movie_profile", return_value=profile
+        ):
+            first = chat.run("start", "", "", {}, "English", {}, "undecided")
+            loved = chat.run(
+                "answer", "Uncatalogued", "", first["state"], "English", {}, "undecided"
+            )
+        self.assertIn("💗 The emotions", {chip["label"] for chip in loved["chips"]})
+        self.assertIn("🤷 Doesn't matter", {chip["label"] for chip in loved["chips"]})
+        self.assertIn("🎲 Choose for me", {chip["label"] for chip in loved["chips"]})
+
+    def test_favorite_movie_profile_uses_cached_tmdb_genres_and_keywords(self):
+        chat.rec.favorite_movie_profile.cache_clear()
+        self.addCleanup(chat.rec.favorite_movie_profile.cache_clear)
+        with patch.object(chat.rec, "_index", None), patch.object(
+            chat.rec, "web_status", return_value="ok"
+        ), patch.object(
+            chat.rec,
+            "tmdb_get",
+            side_effect=[
+                {"results": [{"id": 123, "title": "Iron Man"}]},
+                {
+                    "id": 123,
+                    "title": "Iron Man",
+                    "release_date": "2008-05-02",
+                    "genres": [{"name": "Action"}],
+                    "keywords": {"keywords": [{"name": "superhero"}, {"name": "technology"}]},
+                    "overview": "A technology entrepreneur builds an armored suit.",
+                },
+            ],
+        ) as tmdb_get:
+            profile = chat.rec.favorite_movie_profile("Iron Man")
+        self.assertEqual(["Action"], profile["genres"])
+        self.assertEqual(["superhero", "technology"], profile["keywords"])
+        self.assertEqual(2008, profile["year"])
+        tmdb_get.assert_any_call("/search/movie", query="Iron Man")
+        tmdb_get.assert_any_call("/movie/123", append_to_response="keywords")
+
     def test_why_answer_after_matched_title_moves_to_mood(self):
         title = {"id": "movie-1", "title": "Amelie"}
         with patch.object(chat.rec, "facets", return_value={"genres": GENRES}), patch.object(

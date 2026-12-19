@@ -46,6 +46,54 @@ class WhyExplanationTests(unittest.TestCase):
 
         self.assertEqual(rec.first_sentences(item["overview"]), picks[0]["synopsis"])
 
+    def test_why_uses_verified_selected_filters_in_at_most_two_sentences(self):
+        item = candidate(genres="Action")
+        item.update({
+            "year": 2009,
+            "runtime": 98,
+            "rating": 7.4,
+            "countries": "US",
+            "cast": "Robert Pattinson",
+        })
+        filters = {
+            "genres": ["Action"],
+            "min_year": 2009,
+            "max_year": 2010,
+            "max_runtime": 100,
+            "min_rating": 7.0,
+            "country": "US",
+            "person": "Robert Pattinson",
+            "person_role": "cast",
+        }
+        why = rec.template_why(item, "English", filters=filters)
+        self.assertIn("an action film", why.casefold())
+        self.assertIn("2009–2010", why)
+        self.assertIn("98-minute runtime", why)
+        self.assertIn("Robert Pattinson", why)
+        self.assertLessEqual(len(re.findall(r"[.!?](?:\s|$)", why)), 2)
+
+        turkish = rec.template_why(item, "Turkish", filters=filters)
+        self.assertIn("Aksiyon", turkish)
+        self.assertIn("2009–2010", turkish)
+        self.assertIn("98 dk", turkish)
+
+    def test_why_references_liked_movie_aspect_and_selected_zodiac_vibe(self):
+        item = candidate(genres="Drama")
+        taste = "films like Amelie (2001; genres: Comedy)"
+        said = "Amelie ; The characters"
+        why = rec.template_why(item, "English", taste, said)
+        self.assertIn("Amelie", why)
+        self.assertIn("characters", why)
+
+        context = {
+            "zodiac_label": "Boğa",
+            "zodiac_taste": "rahat ve duyusal",
+        }
+        zodiac_why = rec.template_why(item, "Turkish", context=context)
+        self.assertIn("Boğa burcu", zodiac_why)
+        self.assertIn("rahat ve duyusal", zodiac_why)
+        self.assertIn("Dram", zodiac_why)
+
     def test_turkish_overview_uses_tmdb_locale_then_caches_ollama_translation(self):
         item = candidate()
         item.update({
@@ -270,7 +318,8 @@ class WhyExplanationTests(unittest.TestCase):
             _, picks = rec.choose("a family story", "", [item], "mock", "English", 1)
 
         self.assertEqual(rec.template_why(item, "English"), picks[0]["why"])
-        self.assertIn("A comedy", picks[0]["why"])
+        self.assertIn("Comedy", picks[0]["why"])
+        self.assertIn("Drama", picks[0]["why"])
 
     def test_turkish_fallback_localizes_genre_names(self):
         item = candidate(genres="Comedy|Drama")

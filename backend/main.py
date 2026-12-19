@@ -292,15 +292,16 @@ def recommend(body: RecommendIn):
 
     soft, locked = active(body.filters), active(body.locked)
     filters = {**soft, **locked}
-
-    # A chat filter is just as explicit as a panel filter; never silently drop it.
-    locked_keys = set(soft) | set(locked)
+    target_count = body.count if body.fast_swap else max(3, body.count)
 
     archetype, said = body.archetype, body.said
     latest_user_text = said.rsplit(" ; ", 1)[-1] if said else body.text
     lang = (
         rec.detect_lang(latest_user_text)
         or (body.lang if body.lang in {"English", "Turkish"} else "English")
+    )
+    why_context = vibes.recommendation_context(
+        body.mode, body.zodiac or "", body.answers, lang
     )
 
     if body.mode == "watched":
@@ -429,7 +430,7 @@ def recommend(body: RecommendIn):
         search_timings, perf_token = rec.start_performance()
 
         gather_args = (
-            vec, filters, locked_keys, exclude, body.count,
+            vec, filters, set(locked), exclude, target_count,
             body.web,
         )
         print(
@@ -458,11 +459,15 @@ def recommend(body: RecommendIn):
         print(f"[PERF] Candidates: {len(cands)}", flush=True)
         print(f"[PERF] Web used: {used_web}", flush=True)
         print(f"[PERF] Web status: {web_note}", flush=True)
-        if dropped:
-            logger.error("Recommendation search attempted to relax filters: %s", dropped)
+        unexpected_drops = set(dropped) - set(rec.active_relaxable_filters(filters))
+        if unexpected_drops:
+            logger.error(
+                "Recommendation search attempted to relax protected filters: %s",
+                sorted(unexpected_drops),
+            )
             raise HTTPException(
                 500,
-                "Recommendation search attempted to relax filters unexpectedly.",
+                "Recommendation search attempted to relax protected filters.",
             )
 
     except HTTPException:
@@ -502,8 +507,8 @@ def recommend(body: RecommendIn):
                 "web": web_note,
                 "relaxable": [
                     key
-                    for key in ("mood_genres", "genres", "min_year", "max_year")
-                    if key in filters
+                    for key in ("required_themes", "max_runtime", "min_rating", "arthouse")
+                    if filters.get(key)
                 ],
             })
         raise HTTPException(404, {
@@ -519,14 +524,16 @@ def recommend(body: RecommendIn):
         picks = []
 
         for candidate in cands:
-            if len(picks) >= body.count:
+            if len(picks) >= target_count:
                 break
 
             if any(p["id"] == candidate["id"] for p in picks):
                 continue
 
             pick = dict(candidate)
-            pick["why"] = rec.template_why(pick, lang)
+            pick["why"] = rec.explanation_for_candidate(
+                pick, lang, english, said, filters, why_context
+            )
             pick["synopsis"] = rec.first_sentences(
                 pick.get("overview") or ""
             )
@@ -542,7 +549,9 @@ def recommend(body: RecommendIn):
             cands,
             model,
             lang,
-            body.count
+            target_count,
+            filters,
+            why_context,
         )
 
         elapsed = time.perf_counter() - explanation_started
@@ -552,12 +561,36 @@ def recommend(body: RecommendIn):
     effective_filters = dict(filters)
     has_local_index = rec._local_tmdb_ids() is not None
     final_filter_started = time.perf_counter()
-    picks = [
-        pick for pick in picks
-        if pick.get("source") != "web"
-        and rec.passes(pick, effective_filters)
-        and (not has_local_index or rec.is_in_local_catalog(pick))
-    ]
+    valid_picks = []
+    for pick in picks:
+        relaxed_groups = pick.get("_relaxed_filters", [])
+        unexpected_groups = set(relaxed_groups) - set(
+            rec.active_relaxable_filters(effective_filters)
+        )
+        if unexpected_groups:
+            logger.error(
+                "Recommendation candidate reports protected filter relaxation: %s",
+                sorted(unexpected_groups),
+            )
+            raise HTTPException(
+                500,
+                "Recommendation candidate attempted to relax protected filters.",
+            )
+        candidate_filters = rec.filters_without_relaxations(
+            effective_filters, relaxed_groups
+        )
+        if (
+            pick.get("source") != "web"
+            and rec.passes(pick, candidate_filters)
+            and (not has_local_index or rec.is_in_local_catalog(pick))
+        ):
+            valid_picks.append(pick)
+    picks = valid_picks
+    strict_picks = [pick for pick in picks if not pick.get("_relaxed_filters")]
+    closest_picks = [pick for pick in picks if pick.get("_relaxed_filters")]
+    dropped = sorted({
+        group for pick in closest_picks for group in pick["_relaxed_filters"]
+    })
     stage_timings["final_filter_validation"] = (
         time.perf_counter() - final_filter_started
     )
@@ -566,7 +599,7 @@ def recommend(body: RecommendIn):
         f"{stage_timings['final_filter_validation']:.2f}s",
         flush=True,
     )
-    if not picks:
+    if not strict_picks and not closest_picks:
         if (
             effective_filters.get("persons")
             and len(effective_filters["persons"]) > 1
@@ -591,10 +624,10 @@ def recommend(body: RecommendIn):
     )
 
     card_started = time.perf_counter()
-    cards = [
-        rec.card(
-            p,
-            i,
+    def make_card(pick, position):
+        card = rec.card(
+            pick,
+            position,
             required_actor=effective_filters["person"]
             if effective_filters.get("person_role") == "cast"
             and not effective_filters.get("persons") else None,
@@ -607,11 +640,39 @@ def recommend(body: RecommendIn):
                 else {}
             ),
         )
-        for i, p in enumerate(picks)
+        relaxed_groups = pick.get("_relaxed_filters", [])
+        labels = []
+        if "runtime" in relaxed_groups and effective_filters.get("max_runtime"):
+            limit = effective_filters["max_runtime"]
+            labels.append(
+                f"{limit} dk süre sınırı" if lang == "Turkish"
+                else f"runtime limit ({limit} min)"
+            )
+        if "rating" in relaxed_groups and effective_filters.get("min_rating") is not None:
+            limit = effective_filters["min_rating"]
+            labels.append(
+                f"{limit:.1f} puan alt sınırı" if lang == "Turkish"
+                else f"minimum rating ({limit:.1f})"
+            )
+        if "theme" in relaxed_groups and effective_filters.get("required_themes"):
+            themes = ", ".join(effective_filters["required_themes"])
+            labels.append(
+                f"zorunlu tema: {themes}" if lang == "Turkish"
+                else f"required theme: {themes}"
+            )
+        if "arthouse" in relaxed_groups:
+            labels.append("arthouse filtresi" if lang == "Turkish" else "arthouse preference")
+        card["relaxed_filters"] = labels
+        return card
+
+    cards = [make_card(pick, i) for i, pick in enumerate(strict_picks)]
+    closest_cards = [
+        make_card(pick, len(cards) + i)
+        for i, pick in enumerate(closest_picks)
     ]
     stage_timings["card_serialization"] = time.perf_counter() - card_started
 
-    intro = rec.intro_for_picks(picks, lang)
+    intro = rec.intro_for_picks(strict_picks, lang) if strict_picks else ""
     stage_timings["total"] = time.perf_counter() - total_start
     sortable_stages = {
         name: seconds
@@ -633,6 +694,7 @@ def recommend(body: RecommendIn):
         "used_web": used_web,
         "query": english,
         "picks": cards,
+        "closest_picks": closest_cards,
         "ticket": {
             "date": datetime.date.today().isoformat(),
             "seat": f"ROW: {random.choice('ABCDEFGH')} - SEAT: {random.randint(1, 24)}",

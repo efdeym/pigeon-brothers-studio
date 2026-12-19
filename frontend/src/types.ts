@@ -15,6 +15,7 @@ export interface Title {
   why: string;
   synopsis: string;
   overview: string;
+  relaxed_filters?: string[];
   poster_slot: number;
   poster: string | null;
   source: "local" | "web";
@@ -34,6 +35,7 @@ export interface RecommendResponse {
   unrecognized_exclusions?: string[];
   query: string;
   picks: Title[];
+  closest_picks?: Title[];
   ticket: Ticket;
 }
 

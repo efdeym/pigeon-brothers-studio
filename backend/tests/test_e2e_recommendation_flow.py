@@ -288,15 +288,14 @@ class EndToEndRecommendationFlowTests(unittest.TestCase):
             stack.enter_context(patch.object(self.rec, "web_ranked", side_effect=web_ranked))
             stack.enter_context(patch.object(self.rec._ollama_client, "chat", side_effect=mocked_llm, create=True))
             stack.enter_context(patch.object(self.rec, "localize_picks", side_effect=lambda picks, _lang, _model: picks))
-            if web:
-                mock_idx = self.rec.Index(
-                    ids=[c["id"] for c in catalog],
-                    metas=[{**c} for c in catalog],
-                    overviews=[c["overview"] for c in catalog],
-                    matrix=None,
-                    pos={c["id"]: i for i, c in enumerate(catalog)},
-                )
-                stack.enter_context(patch.object(self.rec, "index", return_value=mock_idx))
+            mock_idx = self.rec.Index(
+                ids=[c["id"] for c in catalog],
+                metas=[{**c} for c in catalog],
+                overviews=[c["overview"] for c in catalog],
+                matrix=self.rec.np.zeros((len(catalog), 1), dtype=self.rec.np.float32),
+                pos={c["id"]: i for i, c in enumerate(catalog)},
+            )
+            stack.enter_context(patch.object(self.rec, "index", return_value=mock_idx))
             status, result = self.post_json("/api/recommend", body.model_dump())
         if status != 200:
             raise main.HTTPException(status_code=status, detail=result.get("detail"))
@@ -471,11 +470,16 @@ class EndToEndRecommendationFlowTests(unittest.TestCase):
         self.report_row("05 runtime", chat_result, history, result, trace)
 
         self.assertEqual(90, chat_result["filters"]["max_runtime"])
-        self.assertEqual([], result["dropped"])
-        self.assertFalse(result["relaxed"])
+        self.assertEqual(["runtime"], result["dropped"])
+        self.assertTrue(result["relaxed"])
         self.assertEqual(90, trace["filters_seen"][0]["max_runtime"])
         self.assertEqual(90, trace["filters_seen"][-1]["max_runtime"])
         self.assertEqual({"runtime-90"}, {pick["id"] for pick in result["picks"]})
+        self.assertEqual(3, len(result["closest_picks"]))
+        self.assertTrue(all(
+            "runtime limit (90 min)" in pick["relaxed_filters"]
+            for pick in result["closest_picks"]
+        ))
 
     def test_06_age_15_pg13_excludes_adult_and_unknown_certificates(self):
         chat_result, history = self.converse({"age": ("15", "")})

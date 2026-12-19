@@ -150,15 +150,48 @@ function describeFilters(f: Filters, tr: boolean): string {
   return parts.join(", ");
 }
 
-const DROP_LABEL: Record<string, [string, string]> = {
-  genres: ["genre", "tür"], min_rating: ["minimum TMDB rating", "minimum TMDB puanı"],
-  max_runtime: ["length", "süre"], min_year: ["start year", "başlangıç yılı"], max_year: ["end year", "bitiş yılı"],
-};
 const ALL_SLOTS = ["mood", "age", "genre", "person", "era", "country", "extra"];
 const DEFAULT_TASTE = "a well-loved, highly rated film";
+const initialChatState = (flow: "normal" | "undecided"): Record<string, unknown> => ({
+  flow,
+  slot: flow === "undecided" ? "loved" : "mood",
+  asked: [],
+  filters: {},
+  moods: [],
+  said: [],
+  archetype: "",
+  seen: [],
+  skipped: [],
+  loved_matched: false,
+  unsupported: [],
+  rating_source: null,
+  intent_checked: false,
+  loved_title: "",
+  loved_genres: [],
+  loved_keywords: [],
+  why_chips: [],
+  why_primary: null,
+  why_selected: "",
+});
+
 const moodQuestion = (lang: Lang): Extract<ItemBody, { kind: "bot" }> => ({
   kind: "bot",
-  text: lang === "Turkish" ? "Bu akşam nasıl bir ruh halindesin?" : "What mood are you in tonight?",
+  text: (() => {
+    const variants = lang === "Turkish"
+      ? [
+          "İyi akşamlar, sinemasever! Projektör hazır, perde senin. Bu akşam ruh haline hangi hikâye eşlik etsin?",
+          "Güvercin Kardeşler Sineması'na hoş geldin; bu akşam hangi duygunun peşindeyiz?",
+          "Salonun ışıkları kısılıyor, projektör hazır. Bu akşam nasıl bir ruh halindesin?",
+          "Sinemamızda yerin hazır. Bu akşam sana eşlik edecek film nasıl bir his bıraksın?",
+        ]
+      : [
+          "Good evening, film lover! The projector is ready and the screen is yours. What kind of story suits your mood tonight?",
+          "Welcome to Pigeon Brothers Studio. What feeling are we looking for in tonight's feature?",
+          "The house lights are dimming and the projector is ready. What mood are you in tonight?",
+          "Make yourself at home in our cinema. What kind of feeling should tonight's film leave you with?",
+        ];
+    return variants[Math.floor(Math.random() * variants.length)];
+  })(),
   chips: [
     { id: "laugh", label: lang === "Turkish" ? "😂 Güldür beni" : "😂 Make me laugh" },
     { id: "cry", label: lang === "Turkish" ? "😢 Biraz ağlat" : "😢 A little cry" },
@@ -167,6 +200,15 @@ const moodQuestion = (lang: Lang): Extract<ItemBody, { kind: "bot" }> => ({
     { id: "mind", label: lang === "Turkish" ? "🧠 Kafa karıştırsın" : "🧠 Mind-bending" },
   ],
 });
+
+function isInitialGreetingReply(reply: string): boolean {
+  return [
+    "Hi! What would you like to watch?",
+    "I'm good, thanks! What would you like to watch?",
+    "Selam! Ne izlemek istersin?",
+    "İyiyim, teşekkürler! Sen ne izlemek istersin?",
+  ].includes(reply.trim());
+}
 
 function Bubble({ who, children }: { who: "bot" | "user"; children: React.ReactNode }) {
   return (
@@ -609,7 +651,7 @@ const setYears = (a?: number, b?: number) => {
         ...base, said, filters: soft, locked, exclude_ids: [...shown.current], count,
         lang: resultLang, model: model || undefined, web, archetype: archetype.current,
       });
-      if (!response.picks.length) {
+      if (!response.picks.length && !response.closest_picks?.length) {
         throw new ApiError("No matching films", { code: "NO_MATCH" });
       }
       data = response;
@@ -631,18 +673,20 @@ const setYears = (a?: number, b?: number) => {
     setPhase("emblem");
     audio.play("drumroll");
     await sleep(600);
-    data.picks.forEach((p) => shown.current.add(p.id));
+    const closestPicks = data.closest_picks ?? [];
+    [...data.picks, ...closestPicks].forEach((p) => shown.current.add(p.id));
     lastTaste.current = data.query;
     setStage("refine");
     setPhase(null);
     audio.play("coo", 2000); // one coo, two seconds at most
     window.setTimeout(() => audio.play("ticketTear"), 450);
 
-    if (data.dropped.length > 0) {
-      const names = data.dropped.map((k) => (DROP_LABEL[k] ? localize(DROP_LABEL[k][0], DROP_LABEL[k][1]) : k)).join(", ");
-      note(localize(`Too few matches, so I loosened: ${names}.`, `Yeterli film çıkmadı, şunları gevşettim: ${names}.`));
-    } else if (data.picks.length < count) {
-      note(localize(`Only ${data.picks.length} film(s) match your filters.`, `Filtrelerine uyan sadece ${data.picks.length} film var.`));
+    const totalPicks = data.picks.length + closestPicks.length;
+    if (totalPicks < Math.max(3, count)) {
+      note(localize(
+        `Only ${totalPicks} safe match(es) were available without relaxing your required filters.`,
+        `Zorunlu filtrelerini koruyarak yalnızca ${totalPicks} güvenli eşleşme bulabildim.`,
+      ));
     }
     data.unrecognized_exclusions?.forEach((phrase) => {
       note(localize(
@@ -655,11 +699,19 @@ const setYears = (a?: number, b?: number) => {
     if (resultLang === "Turkish") {
       window.requestAnimationFrame(() => {
         window.requestAnimationFrame(() => {
-          void localizePicks(data.picks, model || undefined)
-            .then((picks) => {
+          void localizePicks([...data.picks, ...closestPicks], model || undefined)
+            .then((localized) => {
+              const byId = new Map(localized.map((pick) => [pick.id, pick]));
               setItems((xs) => xs.map((item) =>
                 item.id === resultItemId && item.kind === "results"
-                  ? { ...item, data: { ...item.data, picks } }
+                  ? {
+                      ...item,
+                      data: {
+                        ...item.data,
+                        picks: item.data.picks.map((pick) => byId.get(pick.id) ?? pick),
+                        closest_picks: (item.data.closest_picks ?? []).map((pick) => byId.get(pick.id) ?? pick),
+                      },
+                    }
                   : item
               ));
             })
@@ -717,9 +769,8 @@ const setYears = (a?: number, b?: number) => {
   };
   // ---- chat (instant: fixed questions, no LLM) ----
   const chatCall = async (action: "start" | "answer" | "refine" | "pick", text = "", chipId = "") => {
-    const pendingQuestionId = action === "start" && text.trim()
-      ? push(moodQuestion(langRef.current))
-      : null;
+    const hasInitialQuestion = action === "start" && Boolean(text.trim());
+    if (hasInitialQuestion) push(moodQuestion(langRef.current));
     setThinking(true);
     try {
       const res = await sendChat({
@@ -749,7 +800,9 @@ const setYears = (a?: number, b?: number) => {
           text: res.reply,
           chips: res.ready ? undefined : res.chips,
         };
-        if (pendingQuestionId !== null) replaceItem(pendingQuestionId, reply);
+        if (hasInitialQuestion) {
+          if (!isInitialGreetingReply(res.reply)) push(reply);
+        }
         else if (action !== "start" || text.trim()) push(reply);
       }
       setThinking(false);
@@ -775,11 +828,7 @@ const setYears = (a?: number, b?: number) => {
 }
     } catch (e) {
       const x = explain(e, filters);
-      if (pendingQuestionId !== null) {
-        replaceItem(pendingQuestionId, { kind: "bot", text: x.text, chips: x.chips });
-      } else {
-        note(x.text, x.chips);
-      }
+      note(x.text, x.chips);
     } finally {
       setThinking(false);
     }
@@ -799,7 +848,7 @@ const setYears = (a?: number, b?: number) => {
     else if (stageRef.current === "interview") void chatCall("answer", t, chip?.id ?? "");
     else {
       flowRef.current = "normal";
-      chatState.current = {};
+      chatState.current = initialChatState("normal");
       setStage("interview");
       void chatCall("start", t);
     }
@@ -1008,8 +1057,8 @@ const handleDeleteChat = async (chatId: string) => {
     lastRun.current = null;
     archetype.current = "";
     lastTaste.current = "";
-    chatState.current = {};
     flowRef.current = k === "undecided" ? "undecided" : "normal";
+    chatState.current = initialChatState(flowRef.current);
     setStage("interview");
     setTurns(0);
     if (k === "undecided") userSay("🤷 I don't know what to watch");
@@ -1028,7 +1077,6 @@ const handleDeleteChat = async (chatId: string) => {
           chips: immediateChips,
         }
       : moodQuestion(langRef.current));
-    void chatCall("start");
   }
 
   // ---- cards ----
@@ -1052,14 +1100,22 @@ const handleDeleteChat = async (chatId: string) => {
         archetype: archetype.current,
         fast_swap: true,
       });
-      const fresh = data.picks[0];
+      const fresh = data.picks[0] ?? data.closest_picks?.[0];
+      if (!fresh) throw new Error("No replacement film matched the active filters.");
       shown.current.add(fresh.id);
       setItems((xs) =>
-        xs.map((it) =>
-          it.kind === "results" && it.id === resultId
-            ? { ...it, data: { ...it.data, picks: it.data.picks.map((p) => (p.id === t.id ? { ...fresh, poster_slot: p.poster_slot } : p)) } }
-            : it,
-        ),
+        xs.map((it) => {
+          if (it.kind !== "results" || it.id !== resultId) return it;
+          const nextPicks = it.data.picks.filter((p) => p.id !== t.id);
+          const nextClosest = (it.data.closest_picks ?? []).filter((p) => p.id !== t.id);
+          const replacement = { ...fresh, poster_slot: t.poster_slot };
+          if (fresh.relaxed_filters?.length) nextClosest.push(replacement);
+          else nextPicks.push(replacement);
+          return {
+            ...it,
+            data: { ...it.data, picks: nextPicks, closest_picks: nextClosest },
+          };
+        }),
       );
     } catch (e) {
       const x = explain(e, { ...lr.soft, ...lr.locked });
@@ -1221,34 +1277,76 @@ onDelete={(id) => void handleDeleteChat(id)}
                     />
                   )}
 
-                  {it.kind === "results" && (
-                    <div className="space-y-4">
-                      {it.data.intro && <Bubble who="bot">{it.data.intro}</Bubble>}
-                      <Ticket ticket={it.data.ticket} archetype={it.data.archetype} lang={it.lang ?? lang} />
-                      <div className="grid gap-4 [grid-template-columns:repeat(auto-fill,minmax(250px,1fr))]">
-                        {it.data.picks.map((p) => (
-                          <PosterCard
-  key={p.id}
-  title={p}
-  saved={saved.has(p.id)}
-  disliked={disliked.has(p.id)}
-  busy={busyId === p.id}
-  lang={it.lang ?? lang}
-  model={model}
-  onWatch={() => toggleWatch(p)}
-  onSwap={() => replacePick(it.id, p, "swap")}
-  onSeen={() => replacePick(it.id, p, "watched")}
-  onDislike={() => dislikeTitle(p)}
-/>
-                        ))}
+                  {it.kind === "results" && (() => {
+                    const closest = it.data.closest_picks ?? [];
+                    const resultLang = it.lang ?? lang;
+                    const relaxed = [...new Set(closest.flatMap((pick) => pick.relaxed_filters ?? []))];
+                    return (
+                      <div className="space-y-4">
+                        {it.data.intro && <Bubble who="bot">{it.data.intro}</Bubble>}
+                        <Ticket ticket={it.data.ticket} archetype={it.data.archetype} lang={resultLang} />
+                        {it.data.picks.length > 0 && (
+                          <div className="grid gap-4 [grid-template-columns:repeat(auto-fill,minmax(250px,1fr))]">
+                            {it.data.picks.map((p) => (
+                              <PosterCard
+                                key={p.id}
+                                title={p}
+                                saved={saved.has(p.id)}
+                                disliked={disliked.has(p.id)}
+                                busy={busyId === p.id}
+                                lang={resultLang}
+                                model={model}
+                                onWatch={() => toggleWatch(p)}
+                                onSwap={() => replacePick(it.id, p, "swap")}
+                                onSeen={() => replacePick(it.id, p, "watched")}
+                                onDislike={() => dislikeTitle(p)}
+                              />
+                            ))}
+                          </div>
+                        )}
+                        {closest.length > 0 && (
+                          <section className="space-y-3">
+                            <div className="text-center">
+                              <h3 className="font-display text-lg text-amber">
+                                {resultLang === "Turkish" ? "En yakın eşleşmeler" : "Closest matches"}
+                              </h3>
+                              <p className="font-mono text-sm text-cream/60">
+                                {resultLang === "Turkish" ? "Gevşetilen filtreler: " : "Relaxed filters: "}
+                                {relaxed.join(", ")}
+                              </p>
+                            </div>
+                            <div className="grid gap-4 [grid-template-columns:repeat(auto-fill,minmax(250px,1fr))]">
+                              {closest.map((p) => (
+                                <div key={p.id} className="space-y-2">
+                                  <p className="text-center font-mono text-xs text-amber/80">
+                                    {resultLang === "Turkish" ? "Gevşetilen: " : "Relaxed: "}
+                                    {(p.relaxed_filters ?? []).join(", ")}
+                                  </p>
+                                  <PosterCard
+                                    title={p}
+                                    saved={saved.has(p.id)}
+                                    disliked={disliked.has(p.id)}
+                                    busy={busyId === p.id}
+                                    lang={resultLang}
+                                    model={model}
+                                    onWatch={() => toggleWatch(p)}
+                                    onSwap={() => replacePick(it.id, p, "swap")}
+                                    onSeen={() => replacePick(it.id, p, "watched")}
+                                    onDislike={() => dislikeTitle(p)}
+                                  />
+                                </div>
+                              ))}
+                            </div>
+                          </section>
+                        )}
+                        <p className="text-center font-mono text-sm text-cream/50">
+                          {resultLang === "Turkish"
+                            ? 'Tam istediğin gibi değil mi? "daha karanlık", "daha kısa" veya "Türk filmi" gibi değişiklikler isteyebilir ya da yeni sohbet başlatabilirsin.'
+                            : 'Not quite right? Tell me what to change: "darker", "shorter", "a Turkish film"… or start a New chat.'}
+                        </p>
                       </div>
-                      <p className="text-center font-mono text-sm text-cream/50">
-                        {(it.lang ?? lang) === "Turkish"
-                          ? 'Tam istediğin gibi değil mi? "daha karanlık", "daha kısa" veya "Türk filmi" gibi değişiklikler isteyebilir ya da yeni sohbet başlatabilirsin.'
-                          : 'Not quite right? Tell me what to change: "darker", "shorter", "a Turkish film"… or start a New chat.'}
-                      </p>
-                    </div>
-                  )}
+                    );
+                  })()}
                 </div>
               ))}
             </div>

@@ -99,6 +99,8 @@ CHIPS = {
         ("twist", "🌀 The twists", "🌀 Sürprizleri", "surprising twists and clever storytelling", {}),
         ("humor", "😄 The humour", "😄 Mizahı", "witty humour", {}),
         ("look", "🎨 The visuals", "🎨 Görselliği", "beautiful visuals and cinematography", {}),
+        ("why_any", "🤷 Doesn't matter", "🤷 Fark etmez", "", {}),
+        ("why_choose", "🎲 Choose for me", "🎲 Senin yerine seç", "", {}),
     ],
     "refine": [
         ("r_funny", "😂 Funnier", "😂 Daha komik", "funnier and lighter", {}),
@@ -1535,7 +1537,9 @@ def conflict_note(filters: dict, tr: bool) -> str:
 def new_state(flow: str) -> dict:
     return {"flow": flow, "slot": "", "asked": [], "filters": {}, "moods": [], "said": [],
             "archetype": "", "seen": [], "skipped": [], "loved_matched": False,
-            "unsupported": [], "rating_source": None, "intent_checked": False}
+            "unsupported": [], "rating_source": None, "intent_checked": False,
+            "loved_title": "", "loved_genres": [], "loved_keywords": [],
+            "why_chips": [], "why_primary": None, "why_selected": ""}
 
 
 def _ensure_state(state: dict, flow: str) -> dict:
@@ -1572,6 +1576,63 @@ def chips_for(slot: str, tr: bool) -> list[dict]:
     out = [{"id": c[0], "label": c[2] if tr else c[1]} for c in CHIPS.get(slot, [])]
     s = SKIP.get(slot, SKIP["_"])
     return out + [{"id": "skip", "label": s[1] if tr else s[0]}]
+
+
+def _why_options(profile: dict, tr: bool) -> tuple[list[dict], dict | None]:
+    tokens = norm_text(" ".join(
+        [*profile.get("genres", []), *profile.get("keywords", [])]
+    ))
+    if "action" in tokens or any(term in tokens for term in ("superhero", "martial arts", "fight")):
+        rows = [
+            ("action-scenes", "💥 Action scenes", "💥 Aksiyon sahneleri", "action scenes, stunts, and fight choreography"),
+            ("hero-charisma", "🦸 The hero's charisma", "🦸 Kahramanın karizması", "a charismatic hero and memorable lead performance"),
+            ("humor", "😄 The humour", "😄 Mizah", "witty humour"),
+            ("visual-effects", "✨ Visual effects", "✨ Görsel efektler", "visual effects and cinematography"),
+            ("technology", "🤖 Technology", "🤖 Teknoloji", "technology and futuristic ideas"),
+        ]
+    elif "drama" in tokens or "romance" in tokens:
+        rows = [
+            ("feel", "💗 The emotions", "💗 Duygular", "emotional, moving performances"),
+            ("chars", "🧑‍🤝‍🧑 The characters", "🧑‍🤝‍🧑 Karakterler", "memorable characters"),
+            ("relationships", "💕 The relationships", "💕 İlişkiler", "relationships and emotional connection"),
+            ("atmo", "🌫️ The atmosphere", "🌫️ Atmosfer", "a strong atmosphere and mood"),
+        ]
+    elif "science fiction" in tokens or "fantasy" in tokens:
+        rows = [
+            ("world", "🌌 The imagined world", "🌌 Hayalî dünya", "an imaginative world and world-building"),
+            ("visual-effects", "✨ Visuals", "✨ Görsellik", "visual effects and cinematography"),
+            ("technology", "🤖 Technology", "🤖 Teknoloji", "technology and big ideas"),
+            ("chars", "🧑‍🤝‍🧑 The characters", "🧑‍🤝‍🧑 Karakterler", "memorable characters"),
+        ]
+    elif "comedy" in tokens:
+        rows = [
+            ("humor", "😄 The humour", "😄 Mizah", "witty humour and comic timing"),
+            ("chars", "🧑‍🤝‍🧑 The characters", "🧑‍🤝‍🧑 Karakterler", "memorable characters"),
+            ("atmo", "🌤️ The tone", "🌤️ Tonu", "a light, warm atmosphere"),
+            ("twist", "🌀 The story", "🌀 Hikâyesi", "clever storytelling"),
+        ]
+    else:
+        rows = [
+            (item[0], item[1], item[2], item[3])
+            for item in CHIPS["why"] if item[0] not in {"why_any", "why_choose"}
+        ]
+
+    options = [
+        {"id": f"why:{key}", "label": tr_label if tr else en_label, "taste": taste}
+        for key, en_label, tr_label, taste in rows
+    ]
+    primary = options[0] if options else None
+    special = [
+        chip for chip in chips_for("why", tr)
+        if chip["id"] in {"why_any", "why_choose", "skip"}
+    ]
+    return options + special, primary
+
+
+def _chips_for_state(st: dict, slot: str, tr: bool) -> list[dict]:
+    if slot == "why" and st.get("why_chips"):
+        return st["why_chips"]
+    return chips_for(slot, tr)
 
 
 def _person_request(text: str, genre_names: list[str] | None = None) -> tuple[str, str | None] | None:
@@ -1749,6 +1810,7 @@ def absorb(
     genres: list[str],
     refine: bool,
     parsed_message: dict | None = None,
+    tr: bool = False,
 ) -> bool:
     """Apply a chip or typed text to the state. Returns True if something was understood."""
     slot = st["slot"]
@@ -1786,12 +1848,39 @@ def absorb(
     slot_answered = False
     if chip_id:
         chip = next((c for c in CHIPS.get(slot, []) + CHIPS["refine"] if c[0] == chip_id), None)
+        dynamic_option = next(
+            (option for option in st.get("why_chips", []) if option["id"] == chip_id),
+            None,
+        )
+        if chip is None and dynamic_option:
+            chip = (chip_id, dynamic_option["label"], dynamic_option["label"], dynamic_option.get("taste", ""), {})
         if chip:
             slot_satisfied = True
             if chip_id in MOOD_TASTE:
                 _add_mood(st, chip_id, set_archetype=False, add_genre=True)
+            elif chip_id == "why_any":
+                st["why_selected"] = "any"
+            elif chip_id == "why_choose":
+                primary = st.get("why_primary")
+                if primary and primary.get("taste"):
+                    st["moods"].append(primary["taste"])
+                    st["why_selected"] = primary.get("label", "")
+                    if primary.get("label"):
+                        st["said"].append(primary["label"])
+                else:
+                    fallback = next(
+                        (option for option in CHIPS["why"] if option[3]),
+                        None,
+                    )
+                    if fallback:
+                        st["moods"].append(fallback[3])
+                        st["why_selected"] = fallback[2] if tr else fallback[1]
             elif chip[3]:
                 st["moods"].append(chip[3])
+                st["why_selected"] = (
+                    dynamic_option["label"] if dynamic_option
+                    else (chip[2] if tr else chip[1])
+                )
             st["filters"] = merge(st["filters"], chip[4])
             if chip_id in MOOD_ARCH and not st["archetype"]:
                 st["archetype"] = MOOD_ARCH[chip_id]
@@ -1824,16 +1913,45 @@ def absorb(
         if not person_requests and slot == "person" and not refine and len(text) >= 3 and not _clause_is_negative(n):
             person_requests = [(text, None)]
         if slot == "loved" and not refine:
-            hit = next((t for t in rec.titles_search(text, 3)
-                        if norm_text(t["title"]) == n or norm_text(t["title"]).startswith(n)), None)
-            if not hit:
+            hit = next((
+                title for title in rec.titles_search(text, 3)
+                if norm_text(title["title"]) == n
+                or norm_text(title["title"]).startswith(n)
+            ), None)
+            profile = rec.favorite_movie_profile(
+                text, str(hit["id"]) if hit else ""
+            )
+            if not profile and not hit:
                 return False
+            if not profile:
+                profile = {
+                    **hit,
+                    "genres": [],
+                    "keywords": [],
+                    "overview": rec.film_blurb(hit["id"]),
+                }
             slot_satisfied = slot == "loved"
             st["loved_matched"] = True
             slot_answered = True
-            if hit["id"] not in st["seen"]:
-                st["seen"].append(hit["id"])
-            taste = f"films like {rec.film_blurb(hit['id'])}"
+            if profile["id"] not in st["seen"]:
+                st["seen"].append(profile["id"])
+            st["loved_title"] = profile.get("title") or text
+            st["loved_genres"] = profile.get("genres", [])
+            st["loved_keywords"] = profile.get("keywords", [])
+            st["why_chips"], st["why_primary"] = _why_options(profile, tr)
+            details = []
+            if profile.get("year"):
+                details.append(str(profile["year"]))
+            if profile.get("genres"):
+                details.append("genres: " + ", ".join(profile["genres"]))
+            if profile.get("keywords"):
+                details.append("keywords: " + ", ".join(profile["keywords"][:8]))
+            overview = profile.get("overview")
+            if overview:
+                details.append(rec.first_sentences(overview, 1))
+            taste = f"films like {st['loved_title']}"
+            if details:
+                taste += " (" + "; ".join(details) + ")"
             if taste not in st["moods"]:
                 st["moods"].append(taste)
             found = True
@@ -2045,7 +2163,14 @@ def respond(st: dict, tr: bool, ready: bool, ack: str, ui: dict, chips: list | N
         chips = chips_for("refine", tr)[:-1]
         text = prefix + READY[i]
     elif nxt:
-        st["slot"], chips, text = nxt, chips_for(nxt, tr), prefix + Q[nxt][i]
+        st["slot"] = nxt
+        if nxt == "why" and (st.get("loved_genres") or st.get("loved_keywords")):
+            st["why_chips"], st["why_primary"] = _why_options({
+                "genres": st.get("loved_genres", []),
+                "keywords": st.get("loved_keywords", []),
+            }, tr)
+        chips = _chips_for_state(st, nxt, tr)
+        text = prefix + Q[nxt][i]
     else:  # clarify or retry
         text = reply or ""
     return {
@@ -2366,6 +2491,7 @@ def run(
         genres,
         refine=(action == "refine"),
         parsed_message=parsed_message,
+        tr=tr,
     ) if (text or chip_id) else True
     if st.get("pending_person"):
         return _person_prompt(st, tr, ui)
@@ -2382,6 +2508,6 @@ def run(
     if text and not chip_id and not found and slot_before:  # re-ask the same question
         st["slot"] = slot_before
         hint = HINT.get(slot_before, ("", ""))[i]
-        return respond(st, tr, False, "", ui, chips=chips_for(slot_before, tr),
+        return respond(st, tr, False, "", ui, chips=_chips_for_state(st, slot_before, tr),
                        reply=f"{NOT_UNDERSTOOD[i]} {hint or Q[slot_before][i]}")
     return respond(st, tr, False, ack, ui)

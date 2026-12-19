@@ -1719,6 +1719,77 @@ def titles_search(q: str, limit: int = 8) -> list[dict]:
     return [{"id": m["id"], "title": m["title"], "year": m["year"]} for m in (starts + inside)[:limit]]
 
 
+@lru_cache(maxsize=256)
+def favorite_movie_profile(query: str, local_id: str = "") -> dict | None:
+    local_movie = None
+    local_overview = ""
+    ix = _index
+    if ix is not None and local_id in ix.pos:
+        position = ix.pos[local_id]
+        local_movie = ix.metas[position]
+        local_overview = ix.overviews[position]
+
+    tmdb_movie = None
+    if web_status() == "ok":
+        try:
+            if local_movie and local_movie.get("tmdb_id"):
+                movie_id = int(local_movie["tmdb_id"])
+            else:
+                results = tmdb_get("/search/movie", query=query).get("results", [])
+                if not results:
+                    return None
+                normalized_query = norm_text(query)
+                result = next(
+                    (
+                        item for item in results
+                        if norm_text(item.get("title", "")) == normalized_query
+                    ),
+                    results[0],
+                )
+                movie_id = int(result["id"])
+            tmdb_movie = tmdb_get(
+                f"/movie/{movie_id}", append_to_response="keywords"
+            )
+        except requests.RequestException as err:
+            print(f"[CHAT] TMDB favorite-film lookup failed: {err}", flush=True)
+
+    if not local_movie and not tmdb_movie:
+        return None
+
+    tmdb_genres = [
+        item["name"] for item in ((tmdb_movie or {}).get("genres") or [])
+        if item.get("name")
+    ]
+    keyword_data = (tmdb_movie or {}).get("keywords") or {}
+    tmdb_keywords = [
+        item["name"] for item in (keyword_data.get("keywords") or [])
+        if item.get("name")
+    ]
+    genres = tmdb_genres or split(local_movie.get("genres") if local_movie else "")
+    title = (
+        (tmdb_movie or {}).get("title")
+        or (local_movie or {}).get("title")
+    )
+    release_date = (tmdb_movie or {}).get("release_date") or ""
+    year = _year_number(
+        release_date[:4] if isinstance(release_date, str) else None
+    ) or _year_number((local_movie or {}).get("year"))
+    overview = (tmdb_movie or {}).get("overview") or local_overview
+    tmdb_id = (tmdb_movie or {}).get("id") or (local_movie or {}).get("tmdb_id")
+    movie_id = (
+        str(local_movie["id"]) if local_movie else f"movie-{tmdb_id}"
+    )
+    return {
+        "id": movie_id,
+        "tmdb_id": tmdb_id,
+        "title": title or query,
+        "year": year,
+        "genres": genres,
+        "keywords": tmdb_keywords,
+        "overview": overview,
+    }
+
+
 def film_blurb(title_id: str) -> str:
     ix = index()
     k = ix.pos[title_id]
@@ -1954,6 +2025,42 @@ def passes(
     return True
 
 
+RELAXABLE_FILTER_GROUPS = {
+    "runtime": ("max_runtime",),
+    "rating": ("min_rating",),
+    "theme": ("required_themes",),
+    "arthouse": ("arthouse",),
+}
+
+
+def _filter_is_active(value) -> bool:
+    return value is not None and value is not False and not (
+        isinstance(value, (list, tuple, set, dict, str)) and not value
+    )
+
+
+def active_relaxable_filters(filters: dict) -> dict[str, tuple[str, ...]]:
+    return {
+        group: tuple(
+            key for key in keys
+            if key in filters and _filter_is_active(filters[key])
+        )
+        for group, keys in RELAXABLE_FILTER_GROUPS.items()
+        if any(
+            key in filters and _filter_is_active(filters[key])
+            for key in keys
+        )
+    }
+
+
+def filters_without_relaxations(filters: dict, groups: list[str] | set[str]) -> dict:
+    relaxed = dict(filters)
+    for group in groups:
+        for key in RELAXABLE_FILTER_GROUPS.get(group, ()):
+            relaxed.pop(key, None)
+    return relaxed
+
+
 def _identity_text(value) -> str:
     if not isinstance(value, str):
         return ""
@@ -2098,6 +2205,76 @@ def search(
     return out
 
 
+def search_near_matches(
+    vec: np.ndarray,
+    filters: dict,
+    exclude: set[str],
+    count: int,
+    excluded_movies: list[dict] | None = None,
+    strict_candidates: list[dict] | None = None,
+) -> list[dict]:
+    if count <= 0 or vec is None:
+        return []
+
+    groups = active_relaxable_filters(filters)
+    if not groups:
+        return []
+
+    started = time.perf_counter()
+    ix = index()
+    strict_filters = filters_without_relaxations(filters, set(groups))
+    collection_sets = {
+        name: set(_collection_movie_ids(name))
+        for name in strict_filters.get("exclude_collections", [])
+    }
+    blocked = list(excluded_movies or []) + list(strict_candidates or [])
+    blocked_ids = set(exclude)
+    for movie in blocked:
+        if movie.get("id"):
+            blocked_ids.add(str(movie["id"]))
+
+    scoring = np.asarray(ix.matrix @ np.asarray(vec), dtype=float)
+    near = []
+    for position, movie in enumerate(ix.metas):
+        if movie.get("id") in blocked_ids:
+            continue
+        if not passes(movie, strict_filters, _collection_sets=collection_sets):
+            continue
+
+        failed_groups = []
+        for group, keys in groups.items():
+            group_filters = {
+                **strict_filters,
+                **{key: filters[key] for key in keys},
+            }
+            if not passes(movie, group_filters, _collection_sets=collection_sets):
+                failed_groups.append(group)
+        if not failed_groups:
+            continue
+
+        candidate_filters = filters_without_relaxations(filters, failed_groups)
+        if not passes(movie, candidate_filters, _collection_sets=collection_sets):
+            continue
+        near.append({
+            **movie,
+            "overview": ix.overviews[position],
+            "score": float(scoring[position]),
+            "_relaxed_filters": failed_groups,
+        })
+
+    near.sort(key=lambda movie: (len(movie["_relaxed_filters"]), -movie["score"]))
+    unique, seen = [], list(blocked)
+    for movie in near:
+        if any(same_movie(movie, previous) for previous in seen):
+            continue
+        unique.append(movie)
+        seen.append(movie)
+        if len(unique) >= count:
+            break
+    record_performance("near_match_search", time.perf_counter() - started)
+    return unique
+
+
 def _wants_web(f: dict, local: list, need: int) -> bool:
     return len(local) < need
 
@@ -2112,7 +2289,7 @@ def gather(
     k: int = 8,
     excluded_movies: list[dict] | None = None,
 ):
-    """Local + optional web candidates. Filters are never loosened automatically.
+    """Return exact candidates first, then labeled near matches if needed.
     Returns (candidates, dropped_filters, used_web, web_note)."""
     f, note = dict(filters), ("off" if not use_web else "skipped")
     web_used_for_ranking = False
@@ -2170,7 +2347,24 @@ def gather(
     else:
         record_performance("tmdb_discovery", 0.0)
         record_performance("web_search", 0.0)
-    return cands, [], web_used_for_ranking, note
+
+    dropped = []
+    if len(cands) < need:
+        near = search_near_matches(
+            vec,
+            f,
+            exclude | {candidate["id"] for candidate in cands},
+            need - len(cands),
+            excluded_movies=excluded_movies,
+            strict_candidates=cands,
+        )
+        cands.extend(near)
+        dropped = sorted({
+            group
+            for candidate in near
+            for group in candidate.get("_relaxed_filters", [])
+        })
+    return cands, dropped, web_used_for_ranking, note
 
 
 def watched_vector(entries: list[dict]):
@@ -2274,60 +2468,312 @@ def _genre_label(value: str, lang: str) -> str:
     return canonical
 
 
-def template_why(p: dict, lang: str, taste: str = "", said: str = "") -> str:
+def _why_year_range(filters: dict) -> tuple[int | None, int | None]:
+    return _year_number(filters.get("min_year")), _year_number(filters.get("max_year"))
+
+
+def _why_user_aspect(said: str, lang: str) -> str:
+    normalized = norm_text(said)
+    aspects = (
+        (("emotion", "feeling", "duygu", "his"), "emotions", "duygular"),
+        (("character", "karakter"), "characters", "karakterler"),
+        (("relationship", "romance", "iliski", "romantik"), "relationships", "ilişkiler"),
+        (("atmosphere", "mood", "atmosfer"), "atmosphere", "atmosfer"),
+        (("humor", "humour", "mizah", "komedi"), "humor", "mizah"),
+        (("visual", "cinematography", "gorsel", "görüntü"), "visuals", "görsellik"),
+        (("twist", "surprise", "surpriz"), "plot twists", "sürprizler"),
+        (("action scene", "aksiyon sahnesi"), "action scenes", "aksiyon sahneleri"),
+        (("hero", "kahraman"), "the hero", "kahraman"),
+        (("technology", "tech", "teknoloji"), "technology", "teknoloji"),
+    )
+    for terms, english, turkish in aspects:
+        if any(norm_text(term) in normalized for term in terms):
+            return turkish if lang == "Turkish" else english
+    return ""
+
+
+def _why_context_text(context: dict, lang: str) -> str:
+    if context.get("zodiac_label") and context.get("zodiac_taste"):
+        if lang == "Turkish":
+            return (
+                f"{context['zodiac_label']} burcu için seçtiğin "
+                f"{context['zodiac_taste']} vibe'ını kullandım"
+            )
+        return (
+            f"I used the {context['zodiac_taste']} vibe you chose for "
+            f"{context['zodiac_label']}"
+        )
+    if context.get("vibe_description"):
+        if lang == "Turkish":
+            return f"Vibe testinde {context['vibe_description']} seçtin"
+        return f"In the vibe test, you chose {context['vibe_description']}"
+    return ""
+
+
+def template_why(
+    p: dict,
+    lang: str,
+    taste: str = "",
+    said: str = "",
+    filters: dict | None = None,
+    context: dict | None = None,
+) -> str:
+    filters = filters or {}
+    context = context or {}
     all_genres = [
         genre for genre in split(p.get("genres"))
         if norm_text(genre.strip()) not in {"?", "unknown", "n a"}
     ]
     actual_genres = {_canonical_genre(genre) for genre in all_genres}
-    requested_genres = _requested_genres(taste, said)
-    mismatch = bool(actual_genres and requested_genres and not actual_genres & requested_genres)
-    requested_text = " / ".join(
-        _genre_label(genre, lang) for genre in sorted(requested_genres)[:2]
+    request_text = said
+    if (
+        not context.get("zodiac_label")
+        and not context.get("vibe_description")
+        and not taste.casefold().startswith("films like ")
+    ):
+        request_text = f"{request_text} {taste}".strip()
+    requested_genres = {
+        _canonical_genre(genre)
+        for genre in [*filters.get("genres", []), *filters.get("mood_genres", [])]
+    } | _requested_genres(request_text)
+    matching_genres = sorted(actual_genres & requested_genres)
+    mismatch = bool(actual_genres and requested_genres and not matching_genres)
+    genre_text = " / ".join(
+        _genre_label(genre, lang) for genre in sorted(actual_genres)[:2]
     )
-    matching_genres = [
-        genre for genre in all_genres if _canonical_genre(genre) in requested_genres
-    ]
-    displayed_genres = (matching_genres + [
-        genre for genre in all_genres if genre not in matching_genres
-    ])[:2]
-    genres = [_genre_label(genre, lang) for genre in displayed_genres]
-    genre_text = " / ".join(genres)
     year = _year_number(p.get("year"))
-    year_text = str(year) if year is not None else ""
-    director = [
-        name for name in split(p.get("director"))
-        if norm_text(name.strip()) not in {"?", "unknown", "n a"}
-    ][:1]
+    runtime = _finite_number(p.get("runtime"))
+    rating = _finite_number(p.get("rating"))
+    selected_genres = [
+        _genre_label(genre, lang) for genre in sorted(matching_genres)[:2]
+    ]
+    min_year, max_year = _why_year_range(filters)
+    year_matches = year is not None and (
+        min_year is None or year >= min_year
+    ) and (
+        max_year is None or year <= max_year
+    )
+    runtime_limit = _finite_number(filters.get("max_runtime"))
+    rating_limit = _finite_number(filters.get("min_rating"))
+    cast = split(p.get("cast"))
+    directors = split(p.get("director"))
+    actual_countries = set(split(p.get("countries")))
+    selected_countries = set(_selected_countries(filters))
+    matched_countries = sorted(actual_countries & selected_countries)
 
-    if lang == "Turkish":
-        if genre_text and year_text:
-            base = f"{year_text} yapımı {genre_text} türünde bir film"
-        elif genre_text:
-            base = f"{genre_text} türünde bir film"
-        elif year_text:
-            base = f"{year_text} yapımı bir film"
+    facts = []
+    if selected_genres:
+        selected_text = (" ve " if lang == "Turkish" else " and ").join(selected_genres)
+        if lang == "Turkish" and len(selected_genres) == 1:
+            facts.append(f"Film, seçtiğin {selected_text} türünde listeleniyor")
+        elif lang == "Turkish":
+            facts.append(f"Filmde listelenen türler {selected_text}; seçtiklerinle eşleşiyor")
+        elif len(selected_genres) == 1:
+            genre = selected_genres[0].lower()
+            article = "an" if genre[:1] in "aeiou" else "a"
+            facts.append(
+                f"{article.capitalize()} {genre} film, matching your {genre} choice"
+            )
         else:
-            base = "Mevcut eşleşmeler arasından seçilen bir film"
-        if director:
-            base += f"; yönetmeni {director[0]}"
-        if mismatch:
-            base += f"; {requested_text} isteğinle eşleşmiyor"
-        return base + "."
+            facts.append(
+                f"Its listed genres are {genre_text}, matching your {selected_text} choice"
+            )
+    elif mismatch:
+        requested_text = " / ".join(
+            _genre_label(genre, lang) for genre in sorted(requested_genres)[:2]
+        )
+        if lang != "Turkish" and len(actual_genres) == 1:
+            actual_genre = next(iter(actual_genres)).lower()
+            article = "an" if actual_genre[:1] in "aeiou" else "a"
+            facts.append(
+                f"It is {article} {actual_genre} film; it does not match your {requested_text} request"
+            )
+        else:
+            facts.append(
+                f"Film {genre_text} türünde listeleniyor; {requested_text} isteğinle eşleşmiyor"
+                if lang == "Turkish" else
+                f"Its listed genres are {genre_text}, not your requested {requested_text}"
+            )
+    elif genre_text:
+        facts.append(
+            f"Listelenen türleri {genre_text}"
+            if lang == "Turkish" else
+            f"Its listed genres are {genre_text}"
+        )
+    if year is not None:
+        if min_year is not None or max_year is not None:
+            if year_matches:
+                year_range = f"{min_year or '…'}–{max_year or '…'}"
+                facts.append(
+                    f"{year_range} aralığına uyuyor"
+                    if lang == "Turkish" else
+                    f"it falls within your {year_range} year range"
+                )
+        elif not facts:
+            facts.append(
+                f"{year} yapımı"
+                if lang == "Turkish" else
+                f"it was released in {year}"
+            )
+    relaxed_groups = set(p.get("_relaxed_filters", []))
+    if runtime is not None and runtime > 0 and runtime_limit is not None:
+        if lang == "Turkish":
+            runtime_fact = (
+                f"süresi {int(runtime)} dk ve {int(runtime_limit)} dk sınırının altında"
+                if runtime <= runtime_limit else
+                f"süresi {int(runtime)} dk; gevşetilen {int(runtime_limit)} dk sınırını aşıyor"
+            )
+        else:
+            runtime_fact = (
+                f"its {int(runtime)}-minute runtime is within your {int(runtime_limit)}-minute limit"
+                if runtime <= runtime_limit else
+                f"its {int(runtime)}-minute runtime exceeds your relaxed {int(runtime_limit)}-minute limit"
+            )
+        facts.append(runtime_fact)
+    if rating is not None and rating_limit is not None:
+        if lang == "Turkish":
+            rating_fact = (
+                f"puanı {rating:.1f}, seçtiğin {rating_limit:.1f} alt sınırının üzerinde"
+                if rating >= rating_limit else
+                f"puanı {rating:.1f}; gevşetilen {rating_limit:.1f} alt sınırının altında"
+            )
+        else:
+            rating_fact = (
+                f"its rating is {rating:.1f}, above your {rating_limit:.1f} minimum"
+                if rating >= rating_limit else
+                f"its rating is {rating:.1f}, below your relaxed {rating_limit:.1f} minimum"
+            )
+        facts.append(rating_fact)
+    if matched_countries:
+        country_names = [
+            country_name(code, lang == "Turkish") for code in matched_countries
+        ]
+        facts.append(
+            f"ülke filtresine uyuyor ({', '.join(country_names)})"
+            if lang == "Turkish" else
+            f"it matches your country filter ({', '.join(country_names)})"
+        )
+    actor_requests = list(filters.get("persons", []))
+    director_requests = list(filters.get("directors", []))
+    if filters.get("person"):
+        if filters.get("person_role") == "director":
+            director_requests.append(filters["person"])
+        else:
+            actor_requests.append(filters["person"])
+    matched_people = [
+        name for name in actor_requests
+        if norm_text(name) in {norm_text(person) for person in cast}
+    ] + [
+        name for name in director_requests
+        if norm_text(name) in {norm_text(person) for person in directors}
+    ]
+    if matched_people:
+        facts.append(
+            f"{', '.join(matched_people)} filmde yer alıyor"
+            if lang == "Turkish" else
+            f"{', '.join(matched_people)} is in the listed cast or crew"
+        )
+    relaxed_details = []
+    if "runtime" in relaxed_groups and runtime_limit is not None:
+        relaxed_details.append(
+            f"{int(runtime_limit)} dk süre sınırı"
+            if lang == "Turkish" else f"the {int(runtime_limit)}-minute runtime limit"
+        )
+    if "rating" in relaxed_groups and rating_limit is not None:
+        relaxed_details.append(
+            f"{rating_limit:.1f} puan alt sınırı"
+            if lang == "Turkish" else f"the {rating_limit:.1f} rating minimum"
+        )
+    if "theme" in relaxed_groups and filters.get("required_themes"):
+        relaxed_details.append(", ".join(filters["required_themes"]))
+    if "arthouse" in relaxed_groups:
+        relaxed_details.append("arthouse" if lang != "Turkish" else "arthouse filtresi")
+    if relaxed_details:
+        facts.append(
+            f"bu en yakın eşleşmede gevşetilen: {', '.join(relaxed_details)}"
+            if lang == "Turkish" else
+            f"relaxed for this closest match: {', '.join(relaxed_details)}"
+        )
 
-    if genre_text:
-        base = f"A {genre_text.lower()} film"
-    elif year_text:
-        base = "A film"
-    else:
-        base = "A film from the available matches"
-    if year_text:
-        base += f" from {year_text}"
-    if director:
-        base += f", directed by {director[0]}"
-    if mismatch:
-        base += f"; it does not match your {requested_text.lower()} request"
-    return base + "."
+    if facts and lang != "Turkish":
+        facts[0] = facts[0][0].upper() + facts[0][1:]
+    first = (
+        ("; ".join(facts) + ".") if facts else
+        (
+            f"{genre_text} türünde bir film."
+            if genre_text and lang == "Turkish" else
+            f"A {genre_text.lower()} film."
+            if genre_text else
+            f"{year} yapımı bir film."
+            if year is not None and lang == "Turkish" else
+            f"A film from {year}."
+            if year is not None else
+            "Mevcut film verilerinde eşleşen bir öneri."
+            if lang == "Turkish" else
+            "A recommendation from the available film data."
+        )
+    )
+
+    second = ""
+    selected_aspect = _why_user_aspect(said, lang)
+    favorite = re.search(r"\bfilms? like (.+?)(?::|$)", taste, re.I)
+    favorite_title = favorite.group(1).split(" (", 1)[0].strip() if favorite else ""
+    preference_text = _why_context_text(context, lang)
+    if preference_text:
+        if genre_text:
+            second = (
+                f"{preference_text}; filmde listelenen türler {genre_text}."
+                if lang == "Turkish" else
+                f"{preference_text}; the film is listed as {genre_text}."
+            )
+        else:
+            second = preference_text + "."
+    elif selected_aspect and favorite_title:
+        second = (
+            f"{favorite_title} filminde {selected_aspect} beğendiğini söyledin."
+            if lang == "Turkish" else
+            f"You said you liked {selected_aspect} in {favorite_title}."
+        )
+    elif directors:
+        second = (
+            f"Yönetmeni {directors[0]}."
+            if lang == "Turkish" else
+            f"It is directed by {directors[0]}."
+        )
+    elif rating is not None:
+        second = (
+            f"TMDB puanı {rating:.1f}."
+            if lang == "Turkish" else
+            f"Its listed rating is {rating:.1f}."
+        )
+    return " ".join(part for part in (first, second) if part)[:500]
+
+
+def explanation_for_candidate(
+    p: dict,
+    lang: str,
+    taste: str = "",
+    said: str = "",
+    filters: dict | None = None,
+    context: dict | None = None,
+) -> str:
+    filters = filters or {}
+    context = context or {}
+    facts = {
+        "film": {
+            key: p.get(key)
+            for key in ("id", "title", "year", "genres", "cast", "director", "runtime", "rating", "countries")
+        },
+        "relaxed_filters": p.get("_relaxed_filters", []),
+        "filters": filters,
+        "user_selection": {
+            "taste": taste,
+            "said": said,
+            **context,
+        },
+    }
+    print("[WHY] explanation inputs " + json.dumps(facts, ensure_ascii=False, sort_keys=True), flush=True)
+    return template_why(p, lang, taste, said, filters, context)
 
 
 def intro_for_picks(picks: list[dict], lang: str) -> str:
@@ -2368,7 +2814,16 @@ def intro_for_picks(picks: list[dict], lang: str) -> str:
     return "Tonight's picks: " + " | ".join(entries) + "."
 
 
-def choose(taste: str, said: str, cands: list[dict], model: str, lang: str, count: int = 3):
+def choose(
+    taste: str,
+    said: str,
+    cands: list[dict],
+    model: str,
+    lang: str,
+    count: int = 3,
+    filters: dict | None = None,
+    context: dict | None = None,
+):
     started = time.perf_counter()
     picks = []
     for candidate in cands:
@@ -2378,7 +2833,9 @@ def choose(taste: str, said: str, cands: list[dict], model: str, lang: str, coun
             continue
         picks.append({**candidate, "why": ""})
     for p in picks:
-        p["why"] = template_why(p, lang, taste, said)
+        p["why"] = explanation_for_candidate(
+            p, lang, taste, said, filters, context
+        )
         p["synopsis"] = first_sentences(p.get("overview") or "")
     selected = picks[:count]
     record_performance("explanation_generation", time.perf_counter() - started)
@@ -2463,6 +2920,7 @@ def card(
         "director": ", ".join(split(p.get("director"))), "cast": cast[:4],
         "imdb_id": imdb_id, "imdb_rating": (_imdb_cache().get(imdb_id) or None) if imdb_id else None,
         "why": p.get("why", ""), "synopsis": p.get("synopsis", ""), "overview": p.get("overview", ""),
+        "relaxed_filters": p.get("_relaxed_filters", []),
         "poster_slot": i % 3 + 1, "poster": poster_url(p), "source": p.get("source", "local"),
     }
 

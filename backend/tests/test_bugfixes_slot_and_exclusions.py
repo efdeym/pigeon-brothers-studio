@@ -291,7 +291,8 @@ class NegativeConstraintsAndFranchiseTests(unittest.TestCase):
             with patch.object(rec, "pick_model", return_value="mock-model"), patch.object(
                 rec, "to_english", return_value="dramatic movie"
             ), patch.object(rec, "embed_query", return_value=np.ones(4, dtype=np.float32) * 0.5), patch.object(
-                rec, "choose", side_effect=lambda taste, said, cands, m, lang, cnt: ("", cands[:cnt])
+                rec, "choose",
+                side_effect=lambda taste, said, cands, m, lang, cnt, *_: ("", cands[:cnt]),
             ):
                 res = main.recommend(body)
             titles = {p["title"] for p in res["picks"]}

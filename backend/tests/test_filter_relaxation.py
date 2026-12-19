@@ -86,8 +86,10 @@ class FilterRelaxationTests(unittest.TestCase):
         self.assertEqual([], dropped)
         self.assertFalse(used_web)
 
-    def test_filters_are_not_relaxed_when_candidates_are_insufficient(self):
+    def test_gather_fills_shortage_with_only_explicitly_relaxed_soft_filters(self):
         titles = [candidate("movie-1")]
+        near = candidate("movie-2")
+        near["_relaxed_filters"] = ["runtime"]
         observed_filters = []
 
         def search(_vec, filters, _exclude, _k):
@@ -103,17 +105,35 @@ class FilterRelaxationTests(unittest.TestCase):
             "min_year": 2010,
             "max_year": 2020,
         }
-        with patch.object(rec, "search", side_effect=search):
+        with patch.object(rec, "search", side_effect=search), patch.object(
+            rec, "search_near_matches", return_value=[near]
+        ) as near_search:
             found, dropped, _, _ = rec.gather(
                 [0.0], filters, {"min_rating", "min_year"}, set(),
                 need=2, use_web=False,
             )
-        self.assertEqual(["movie-1"], [item["id"] for item in found])
-        self.assertEqual([], dropped)
+        self.assertEqual(["movie-1", "movie-2"], [item["id"] for item in found])
+        self.assertEqual(["runtime"], dropped)
         self.assertEqual(
             [filters],
             observed_filters,
         )
+        self.assertEqual({"movie-1"}, near_search.call_args.args[2])
+
+    def test_gather_returns_at_least_three_when_safe_near_matches_exist(self):
+        strict = [candidate("movie-1"), candidate("movie-2")]
+        near = candidate("movie-3")
+        near["_relaxed_filters"] = ["rating"]
+        with patch.object(rec, "search", return_value=strict), patch.object(
+            rec, "search_near_matches", return_value=[near]
+        ):
+            found, dropped, _, _ = rec.gather(
+                [0.0], {"min_rating": 8}, set(), set(),
+                need=3, use_web=False,
+            )
+        self.assertEqual(3, len(found))
+        self.assertEqual(["rating"], dropped)
+        self.assertEqual(["movie-1", "movie-2", "movie-3"], [item["id"] for item in found])
 
     def test_chat_genre_request_stays_active_when_no_matches_exist(self):
         titles = [candidate("movie-comedy", genres="Comedy")]
@@ -125,16 +145,19 @@ class FilterRelaxationTests(unittest.TestCase):
         self.assertEqual([], dropped)
         self.assertEqual([], found)
 
-    def test_panel_locked_runtime_is_not_relaxed(self):
+    def test_panel_runtime_relaxation_is_labeled_as_a_near_match(self):
         titles = [candidate("movie-long", genres="Comedy")]
         titles[0]["runtime"] = 120
-        with patch.object(rec, "search", side_effect=self.catalog_search(titles)):
+        titles[0]["_relaxed_filters"] = ["runtime"]
+        with patch.object(rec, "search", side_effect=self.catalog_search(titles)), patch.object(
+            rec, "search_near_matches", return_value=titles
+        ):
             found, dropped, _, _ = rec.gather(
                 [0.0], {"max_runtime": 90}, {"max_runtime"}, set(),
                 need=1, use_web=False,
             )
-        self.assertEqual([], found)
-        self.assertEqual([], dropped)
+        self.assertEqual(["movie-long"], [item["id"] for item in found])
+        self.assertEqual(["runtime"], dropped)
 
     def test_panel_locked_genre_is_not_relaxed(self):
         titles = [candidate("movie-comedy", genres="Comedy")]
@@ -190,6 +213,59 @@ class FilterRelaxationTests(unittest.TestCase):
         self.assertEqual([], found)
         self.assertEqual([], dropped)
 
+    def test_near_matches_preserve_genre_era_country_actor_and_exclusions(self):
+        safe = candidate("movie-safe", genres="Science Fiction", country="JP")
+        safe.update({
+            "tmdb_id": 1,
+            "year": 1995,
+            "runtime": 120,
+            "rating": 6.0,
+            "cast": "Robert Pattinson",
+        })
+        wrong_year = {**safe, "id": "movie-old", "year": 1989, "tmdb_id": 2}
+        wrong_country = {**safe, "id": "movie-country", "countries": "FR", "tmdb_id": 3}
+        wrong_actor = {**safe, "id": "movie-actor", "cast": "Other Actor", "tmdb_id": 4}
+        wrong_genre = {**safe, "id": "movie-genre", "genres": "Comedy", "tmdb_id": 5}
+        excluded_actor = {**safe, "id": "movie-excluded-actor", "cast": "Excluded Actor", "tmdb_id": 6}
+        excluded_series = {**safe, "id": "movie-excluded-series", "tmdb_id": 999}
+        excluded_genre = {
+            **safe, "id": "movie-excluded-genre",
+            "genres": "Science Fiction|Horror", "tmdb_id": 7,
+        }
+        movies = [
+            safe, wrong_year, wrong_country, wrong_actor, wrong_genre,
+            excluded_actor, excluded_series, excluded_genre,
+        ]
+        ix = types.SimpleNamespace(
+            metas=movies,
+            overviews=[movie["overview"] for movie in movies],
+            matrix=rec.np.eye(len(movies), dtype=float),
+            pos={movie["id"]: i for i, movie in enumerate(movies)},
+        )
+        filters = {
+            "genres": ["Science Fiction"],
+            "exclude_genres": ["Horror"],
+            "min_year": 1990,
+            "max_year": 1999,
+            "country": "JP",
+            "person": "Robert Pattinson",
+            "person_role": "cast",
+            "exclude_persons": ["Excluded Actor"],
+            "exclude_collections": ["Saga"],
+            "exclude_person_movie_ids": [777],
+            "max_runtime": 100,
+            "min_rating": 7.0,
+        }
+        with patch.object(rec, "index", return_value=ix), patch.object(
+            rec, "_collection_movie_ids", return_value={999}
+        ):
+            found = rec.search_near_matches(
+                rec.np.array([1.0] + [0.0] * (len(movies) - 1)),
+                filters, set(), 3,
+            )
+        self.assertEqual(["movie-safe"], [movie["id"] for movie in found])
+        self.assertEqual(["runtime", "rating"], found[0]["_relaxed_filters"])
+
     def recommend_with_mocked_pipeline(self, body, gather_result):
         chosen = list(gather_result[0][:1])
         with patch.object(rec, "pick_model", return_value="mock-model"), patch.object(
@@ -212,18 +288,26 @@ class FilterRelaxationTests(unittest.TestCase):
             result = main.recommend(body)
         return result, gather
 
-    def test_api_fails_closed_if_search_reports_relaxed_filters(self):
+    def test_api_separates_labeled_near_matches_from_exact_picks(self):
         body = main.RecommendIn(
             mode="mood",
             text="test taste",
             count=1,
-            filters=main.Filters(genres=["Comedy"], min_year=2000),
+            filters=main.Filters(genres=["Comedy"], min_year=2000, max_runtime=80),
         )
-        with self.assertRaises(main.HTTPException) as raised:
-            self.recommend_with_mocked_pipeline(
-                body, ([candidate("movie-1")], ["genres"], False, "off")
-            )
-        self.assertEqual(500, raised.exception.status_code)
+        near = candidate("movie-1")
+        near["runtime"] = 100
+        near["_relaxed_filters"] = ["runtime"]
+        result, _ = self.recommend_with_mocked_pipeline(
+            body, ([near], ["runtime"], False, "off")
+        )
+        self.assertEqual([], result["picks"])
+        self.assertEqual(["movie-1"], [item["id"] for item in result["closest_picks"]])
+        self.assertEqual(
+            ["runtime limit (80 min)"],
+            result["closest_picks"][0]["relaxed_filters"],
+        )
+        self.assertTrue(result["relaxed"])
 
     def test_api_does_not_claim_relaxation_when_no_filters_dropped(self):
         body = main.RecommendIn(mode="mood", text="test taste", count=1)
@@ -333,7 +417,7 @@ class FilterRelaxationTests(unittest.TestCase):
         self.assertTrue({"genres", "country", "max_cert"}.issubset(locked_keys))
         self.assertEqual([], result["dropped"])
 
-    def test_chat_requested_filters_are_locked_from_automatic_relaxation(self):
+    def test_only_filter_panel_values_are_locked_against_near_match_relaxation(self):
         body = main.RecommendIn(
             mode="mood",
             text="romantic comedy, Christmas, Emma Watson",
@@ -353,11 +437,7 @@ class FilterRelaxationTests(unittest.TestCase):
             body, ([matching], [], False, "off")
         )
 
-        locked_keys = gather.call_args.args[2]
-        self.assertTrue(
-            {"genres", "country", "required_themes", "person", "person_role"}
-            .issubset(locked_keys)
-        )
+        self.assertEqual(set(), gather.call_args.args[2])
 
     def test_fast_swap_keeps_actor_filter_and_returns_only_available_matches(self):
         body = main.RecommendIn(
@@ -596,8 +676,7 @@ class FilterRelaxationTests(unittest.TestCase):
         self.assertEqual(["yilbasi"], effective["required_themes"])
         self.assertEqual(["Comedy", "Romance"], effective["genres"])
         self.assertEqual("THEME_NO_MATCH", raised.exception.detail["code"])
-        self.assertIn("genres", raised.exception.detail["relaxable"])
-        self.assertIn("min_year", raised.exception.detail["relaxable"])
+        self.assertEqual(["required_themes"], raised.exception.detail["relaxable"])
         self.assertNotIn("country", raised.exception.detail["relaxable"])
         self.assertNotIn("person", raised.exception.detail["relaxable"])
         self.assertIn('"required_themes": ["yilbasi"]', output.getvalue())
