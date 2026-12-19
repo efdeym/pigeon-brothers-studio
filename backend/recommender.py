@@ -71,9 +71,6 @@ TV_CERTS = {"TV-Y": "G", "TV-Y7": "G", "TV-G": "G", "TV-PG": "PG", "TV-14": "PG-
 RISKY = {"horror", "crime", "thriller", "war"}
 
 
-# Filters are never removed automatically. The client can ask the viewer which
-# optional preference to relax after an empty result.
-SOFT = []
 ARTHOUSE_MIN_RATING = 7.0
 ARTHOUSE_MIN_VOTES = 50
 ARTHOUSE_MAX_VOTES = 5000
@@ -81,6 +78,7 @@ ARTHOUSE_MAX_POPULARITY = 50.0
 FAMILY_GENRE_ID = 10751
 
 HARD = {
+    "mood_genres",
     "max_cert",
     "country",
     "countries",
@@ -99,6 +97,9 @@ HARD = {
     "min_rating",
     "max_runtime",
 }
+
+# Filters are only relaxed after an explicit user choice.
+SOFT = []
 
 FRANCHISE_ALIASES = {
     "alacakaranlik": "twilight",
@@ -1858,6 +1859,9 @@ def passes(
         if rating is None or not 0 <= rating <= 10 or min_rating is None or rating < min_rating:
             return False
     genres = {g.lower() for g in split(m.get("genres"))}
+    mood_genres = {g.lower() for g in f.get("mood_genres", [])}
+    if mood_genres and not mood_genres.intersection(genres):
+        return False
     wanted = {g.lower() for g in f.get("genres", [])}
     if wanted:
         if f.get("genres_all"):
@@ -2108,73 +2112,65 @@ def gather(
     k: int = 8,
     excluded_movies: list[dict] | None = None,
 ):
-    """Local + optional web candidates. Only unlocked SOFT filters are loosened.
+    """Local + optional web candidates. Filters are never loosened automatically.
     Returns (candidates, dropped_filters, used_web, web_note)."""
-    f, dropped, note = dict(filters), [], ("off" if not use_web else "skipped")
+    f, note = dict(filters), ("off" if not use_web else "skipped")
     web_used_for_ranking = False
     excluded_movies = excluded_movies or []
     auteur_directors = _catalog_auteur_directors(index().metas) if f.get("arthouse") else set()
     for collection_name in f.get("exclude_collections", []):
         _collection_movie_ids(collection_name)
-    while True:
-        print(
-            "[FILTERS] local catalog search "
-            + json.dumps(f, ensure_ascii=False, sort_keys=True),
-            flush=True,
-        )
-        if excluded_movies:
-            local = search(vec, f, exclude, k, excluded_movies=excluded_movies)
-        else:
-            local = search(vec, f, exclude, k)
+    print(
+        "[FILTERS] local catalog search "
+        + json.dumps(f, ensure_ascii=False, sort_keys=True),
+        flush=True,
+    )
+    if excluded_movies:
+        local = search(vec, f, exclude, k, excluded_movies=excluded_movies)
+    else:
+        local = search(vec, f, exclude, k)
+    if f.get("arthouse"):
+        local = sorted(local, key=lambda movie: _arthouse_rank_key(movie, auteur_directors))
+    cands = local
+    should_search_web = use_web and _wants_web(f, local, need)
+    if should_search_web:
+        pool, note = web_ranked(vec, f, exclude | {c["id"] for c in local})
+        ix = index()
+        local_by_id = {
+            movie_id: {**ix.metas[position], "overview": ix.overviews[position]}
+            for movie_id, position in ix.pos.items()
+        }
+        web_candidates = []
+        for web_movie in pool:
+            local_movie = local_by_id.get(web_movie.get("id"))
+            if (
+                local_movie is None
+                or not passes(local_movie, f)
+                or any(same_movie(local_movie, excluded) for excluded in excluded_movies)
+            ):
+                continue
+            web_candidates.append({
+                **local_movie,
+                "score": web_movie.get("score", 0.0),
+            })
+        web_used_for_ranking = bool(web_candidates)
+        merged = {c["id"]: c for c in local + web_candidates}
+        unique, seen = [], []
+        for candidate in merged.values():
+            if any(same_movie(candidate, previous) for previous in seen):
+                continue
+            unique.append(candidate)
+            seen.append(candidate)
         if f.get("arthouse"):
-            local = sorted(local, key=lambda movie: _arthouse_rank_key(movie, auteur_directors))
-        cands = local
-        should_search_web = use_web and _wants_web(f, local, need)
-        if should_search_web:
-            pool, note = web_ranked(vec, f, exclude | {c["id"] for c in local})
-            ix = index()
-            local_by_id = {
-                movie_id: {**ix.metas[position], "overview": ix.overviews[position]}
-                for movie_id, position in ix.pos.items()
-            }
-            web_candidates = []
-            for web_movie in pool:
-                local_movie = local_by_id.get(web_movie.get("id"))
-                if (
-                    local_movie is None
-                    or not passes(local_movie, f)
-                    or any(same_movie(local_movie, excluded) for excluded in excluded_movies)
-                ):
-                    continue
-                web_candidates.append({
-                    **local_movie,
-                    "score": web_movie.get("score", 0.0),
-                })
-            web_used_for_ranking = web_used_for_ranking or bool(web_candidates)
-            merged = {c["id"]: c for c in local + web_candidates}
-            unique, seen = [], []
-            for candidate in merged.values():
-                if any(same_movie(candidate, previous) for previous in seen):
-                    continue
-                unique.append(candidate)
-                seen.append(candidate)
-            if f.get("arthouse"):
-                cands = sorted(
-                    unique, key=lambda movie: _arthouse_rank_key(movie, auteur_directors)
-                )[:k]
-            else:
-                cands = sorted(unique, key=lambda c: -c["score"])[:k]
+            cands = sorted(
+                unique, key=lambda movie: _arthouse_rank_key(movie, auteur_directors)
+            )[:k]
         else:
-            record_performance("tmdb_discovery", 0.0)
-            record_performance("web_search", 0.0)
-        if len(cands) >= need:
-            break
-        key = next((x for x in SOFT if x in f and x not in locked), None)
-        if key is None:
-            break
-        f.pop(key)
-        dropped.append(key)
-    return cands, dropped, web_used_for_ranking, note
+            cands = sorted(unique, key=lambda c: -c["score"])[:k]
+    else:
+        record_performance("tmdb_discovery", 0.0)
+        record_performance("web_search", 0.0)
+    return cands, [], web_used_for_ranking, note
 
 
 def watched_vector(entries: list[dict]):

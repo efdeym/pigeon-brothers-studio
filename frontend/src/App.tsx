@@ -46,7 +46,7 @@ type LastRun = {
   lang?: Lang;
 };
 type ItemBody =
-  | { kind: "bot"; text: string; chips?: Chip[] }
+  | { kind: "bot"; text: string; chips?: Chip[]; noMatch?: boolean }
   | { kind: "user"; text: string }
   | { kind: "welcome" }
   | { kind: "quiz" }
@@ -56,6 +56,31 @@ type Item = ItemBody & { id: number };
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+function isNoMatchNotice(item: Item): boolean {
+  if (item.kind !== "bot") return false;
+  return item.noMatch === true
+    || item.text.startsWith("No film matches all your filters.")
+    || item.text.startsWith("Filtrelerinin hepsine uyan film bulamadım.")
+    || item.text.startsWith("I couldn't find a film featuring both ")
+    || item.text.includes("oyuncularının ikisinin de yer aldığı ve diğer filtrelere uyan bir film bulamadım.")
+    || item.text.startsWith("I couldn't find a film matching the ")
+    || item.text.includes("temalı uygun film bulamadım.");
+}
+
+function hideNoMatchAlongsideResults(items: Item[]): Item[] {
+  return items.some((item) => item.kind === "results")
+    ? items.filter((item) => !isNoMatchNotice(item))
+    : items;
+}
+
+function isNoMatchError(error: unknown): boolean {
+  if (!(error instanceof ApiError) || !error.detail || typeof error.detail !== "object") {
+    return false;
+  }
+  const code = (error.detail as { code?: unknown }).code;
+  return code === "NO_MATCH" || code === "THEME_NO_MATCH" || code === "ACTORS_NO_COMMON_MOVIES";
+}
 
 const TR_WORDS = new Set(["selam", "merhaba", "naber", "istiyorum", "olsun", "evet", "hayır", "hayir", "dizi", "izlemek", "türk", "aile", "komik", "korku", "ben", "bana", "öner", "oner", "ne", "nasıl", "nasil", "romantik", "komedi", "yilbasi", "film", "filmi", "filmler", "bir", "ve", "temali", "guzel", "cok", "icin", "olan"]);
 const EN_WORDS = new Set(["the", "is", "are", "what", "want", "movie", "movies", "film", "films", "something", "please", "hello", "hi", "yes", "no", "funny", "scary", "me", "my", "i", "like", "looking", "for", "romantic", "comedy", "christmas", "new", "year", "recommend", "watch", "with", "and", "a", "to", "do"]);
@@ -78,23 +103,49 @@ function detectLang(text: string): Lang | null {
 
 function describeFilters(f: Filters, tr: boolean): string {
   const parts: string[] = [];
-  if (f.min_year || f.max_year) parts.push(`${f.min_year ?? "…"}–${f.max_year ?? "…"}`);
+  if (f.min_year != null || f.max_year != null) {
+    parts.push(`${f.min_year ?? "…"}–${f.max_year ?? "…"}`);
+  }
   const countries = [...new Set([...(f.countries ?? []), ...(f.country ? [f.country] : [])])];
   if (countries.length) parts.push(`${tr ? "ülke" : "country"}: ${countries.join(", ")}`);
   if (f.exclude_countries?.length) {
     parts.push(`${tr ? "ülke hariç" : "exclude country"}: ${f.exclude_countries.join(", ")}`);
   }
-  if (f.person) parts.push(f.person);
-  if (f.persons?.length) parts.push(f.persons.join(f.persons_all === false ? " / " : " + "));
-  if (f.exclude_persons?.length) parts.push(`${tr ? "excluded actor" : "excluding actors"}: ${f.exclude_persons.join(", ")}`);
-  if (f.directors?.length) parts.push(`${tr ? "yönetmen" : "directors"}: ${f.directors.join(", ")}`);
+  if (f.person) parts.push(`${tr ? "oyuncu/yönetmen" : "person"}: ${f.person}`);
+  if (f.persons?.length) {
+    parts.push(`${tr ? "oyuncular" : "actors"}: ${f.persons.join(f.persons_all === false ? " / " : " + ")}`);
+  }
+  if (f.exclude_persons?.length) {
+    parts.push(`${tr ? "hariç tutulan oyuncu" : "excluding actors"}: ${f.exclude_persons.join(", ")}`);
+  }
+  if (f.directors?.length) {
+    parts.push(`${tr ? "yönetmenler" : "directors"}: ${f.directors.join(", ")}`);
+  }
   if (f.max_cert) parts.push(`${tr ? "yaş sınırı ≤" : "age ≤"} ${f.max_cert}`);
   if (f.max_runtime) parts.push(`≤ ${f.max_runtime} ${tr ? "dk" : "min"}`);
   if (f.min_rating) parts.push(`${tr ? "TMDB puanı" : "TMDB rating"} ≥ ${f.min_rating}`);
-  if (f.genres?.length) parts.push(f.genres.join("/"));
+  if (f.mood_genres?.length) {
+    parts.push(`${tr ? "ruh hâli türü" : "mood genre"}: ${f.mood_genres.join("/")}`);
+  }
+  if (f.genres?.length) {
+    parts.push(`${tr ? "seçilen tür" : "selected genre"}: ${f.genres.join(f.genres_all ? " + " : "/")}`);
+  }
   if (f.exclude_genres?.length) parts.push(`${tr ? "hariç" : "not"} ${f.exclude_genres.join("/")}`);
-  if (f.exclude_people?.length) parts.push(`${tr ? "hariç oyuncu" : "without"}: ${f.exclude_people.join(", ")}`);
-  if (f.exclude_collections?.length) parts.push(`${tr ? "hariç seri" : "excluded series"}: ${f.exclude_collections.join("/")}`);
+  if (f.required_themes?.length) {
+    const names: Record<string, string> = tr
+      ? { yilbasi: "Yılbaşı / Noel", halloween: "Cadılar Bayramı", superkahraman: "Süperkahraman" }
+      : { yilbasi: "Christmas / New Year's", halloween: "Halloween", superkahraman: "Superhero" };
+    parts.push(`${tr ? "zorunlu tema" : "required theme"}: ${f.required_themes.map((x) => names[x] ?? x).join("/")}`);
+  }
+  if (f.exclude_themes?.length) {
+    parts.push(`${tr ? "hariç tutulan tema" : "excluded theme"}: ${f.exclude_themes.join("/")}`);
+  }
+  if (f.exclude_people?.length) {
+    parts.push(`${tr ? "hariç tutulan kişi" : "excluding people"}: ${f.exclude_people.join(", ")}`);
+  }
+  if (f.exclude_collections?.length) {
+    parts.push(`${tr ? "hariç tutulan seri" : "excluded series"}: ${f.exclude_collections.join("/")}`);
+  }
   if (f.arthouse) parts.push(tr ? "niş sanat sineması" : "arthouse");
   return parts.join(", ");
 }
@@ -187,7 +238,9 @@ export default function App() {
   const [curtainOpen, setCurtainOpen] = useState(Boolean(restoredSession?.items.length));
   const [curtainDone, setCurtainDone] = useState(Boolean(restoredSession?.items.length));
   const [dim, setDim] = useState(true);
-  const [items, setItems] = useState<Item[]>(restoredSession?.items ?? []);
+  const [items, setItems] = useState<Item[]>(
+    () => hideNoMatchAlongsideResults(restoredSession?.items ?? [])
+  );
   const [phase, setPhase] = useState<"popcorn" | "emblem" | null>(null);
   const [thinking, setThinking] = useState(false);
   const [input, setInput] = useState(restoredSession?.input ?? "");
@@ -256,7 +309,8 @@ export default function App() {
     return id;
   };
   const replaceItem = (id: number, body: ItemBody) => setItems((xs) => xs.map((i) => (i.id === id ? { ...body, id } : i)));
-  const note = (text: string, chips?: Chip[]) => push({ kind: "bot", text, chips });
+  const note = (text: string, chips?: Chip[], noMatch = false) =>
+    push({ kind: "bot", text, chips, noMatch });
   const userSay = (text: string) => {
     setTurns((n) => n + 1);
     push({ kind: "user", text });
@@ -330,6 +384,33 @@ const setYears = (a?: number, b?: number) => {
         relaxable?: string[];
       })
       : null;
+    const relaxationChoices = (filters: Filters): Chip[] => {
+      const choices: Chip[] = [];
+      if (filters.min_year != null || filters.max_year != null) {
+        const era = filters.min_year != null && filters.max_year != null
+          ? `${filters.min_year}-${filters.max_year}`
+          : filters.min_year != null
+            ? `${filters.min_year}+`
+            : `<=${filters.max_year}`;
+        choices.push({
+          id: "relax:era",
+          label: tr(`Remove ${era} year filter`, `${era} dönem filtresini kaldır`),
+        });
+      }
+      for (const genre of filters.mood_genres ?? []) {
+        choices.push({
+          id: `relax:mood-genre:${encodeURIComponent(genre)}`,
+          label: tr(`Remove mood genre: ${genre}`, `Ruh hâli türünü kaldır: ${genre}`),
+        });
+      }
+      for (const genre of filters.genres ?? []) {
+        choices.push({
+          id: `relax:genre:${encodeURIComponent(genre)}`,
+          label: tr(`Remove selected genre: ${genre}`, `Seçilen türü kaldır: ${genre}`),
+        });
+      }
+      return choices;
+    };
     if (d?.code === "UNRESOLVED_EXCLUSION") {
       const cols = d.unresolved_collections ?? [];
       const ppl = d.unresolved_people ?? [];
@@ -383,12 +464,11 @@ const setYears = (a?: number, b?: number) => {
           ...series,
           ...people,
           tr(
-            "I did not search or return films because that could violate your exclusion. Please clarify the exact series/actor, or clear filters to remove the restriction.",
-            "Hariç tutma kısıtını ihlal etmemek için arama yapmadım ve film döndürmedim. Lütfen seri/oyuncu adını netleştir ya da kısıtı kaldırmak için filtreleri temizle.",
+            "I did not search or return films because that could violate your exclusion. Please clarify the exact series/actor.",
+            "Hariç tutma kısıtını ihlal etmemek için arama yapmadım ve film döndürmedim. Lütfen seri/oyuncu adını netleştir.",
           ),
         ].join("\n"),
         chips: [
-          { id: "ui:clear", label: tr("Clear filters and retry", "Filtreleri temizle ve tekrar dene") },
           { id: "ui:new", label: tr("New chat", "Yeni sohbet") },
         ],
       };
@@ -397,25 +477,14 @@ const setYears = (a?: number, b?: number) => {
       const themes = (d.required_themes ?? []).map((theme) =>
         theme === "yilbasi" ? tr("Christmas / New Year's", "Yılbaşı / Noel") : theme
       );
-      const relaxableLabels: Record<string, [string, string]> = {
-        genres: ["genre", "tür"],
-        min_year: ["release year", "yıl"],
-        max_year: ["release year", "yıl"],
-        country: ["country", "ülke"],
-        max_cert: ["age rating", "yaş sınırı"],
-        max_runtime: ["runtime", "süre"],
-        min_rating: ["rating", "puan"],
-        person: ["actor/director", "oyuncu/yönetmen"],
-      };
-      const options = [...new Set(d.relaxable ?? [])]
-        .map((key) => relaxableLabels[key] ? tr(...relaxableLabels[key]) : key)
-        .join(", ");
       const theme = themes.join(", ") || tr("holiday", "yılbaşı");
+      const choices = relaxationChoices(active);
       return {
         text: tr(
-          `I couldn't find a film matching the ${theme} theme. Which filter should I relax while keeping the theme? ${options}.`,
-          `${theme} temalı uygun film bulamadım. Temayı koruyarak hangi filtreyi gevşetelim? ${options}.`,
+          `I couldn't find a film matching the ${theme} theme. Choose a filter below to relax while keeping the theme.`,
+          `${theme} temalı uygun film bulamadım. Temayı koruyarak gevşetmek istediğin filtreyi aşağıdan seç.`,
         ) + (exclusionWarning ? `\n${exclusionWarning}` : ""),
+        chips: [...choices, { id: "ui:new", label: tr("New chat", "Yeni sohbet") }],
       };
     }
     if (d?.code === "ACTORS_NO_COMMON_MOVIES") {
@@ -426,7 +495,7 @@ const setYears = (a?: number, b?: number) => {
           `${actors} oyuncularının ikisinin de yer aldığı ve diğer filtrelere uyan bir film bulamadım. Hangi filtreyi değiştirmek istersin?`,
         ),
         chips: [
-          { id: "ui:clear", label: tr("Clear filters and retry", "Filtreleri temizle ve tekrar dene") },
+          ...relaxationChoices(active),
           { id: "ui:new", label: tr("New chat", "Yeni sohbet") },
         ],
       };
@@ -434,10 +503,7 @@ const setYears = (a?: number, b?: number) => {
     if (d?.code === "NO_MATCH") {
       const w = d.web ?? "";
       const effectiveFilters = active;
-      const relaxChips: Chip[] = [
-        ...(active.min_year || active.max_year ? [{ id: "relax:era", label: tr("Remove year filter", "1990'lar filtresini kaldır") }] : []),
-        ...(active.genres?.length ? [{ id: "relax:genre", label: tr("Remove genre filter", "Komedi filtresini kaldır") }] : []),
-      ];
+      const relaxChips = relaxationChoices(effectiveFilters);
       const why =
         w === "off" ? tr("Internet search is switched off (checkbox in the filters).", "İnternet araması kapalı (filtrelerdeki kutu).")
         : w === "no_key" ? tr("Internet search is on, but the backend has no TMDB key. Put your key in keys.bat and start the backend with run_backend.bat.", "İnternet araması açık ama backend'de TMDB anahtarı yok. Anahtarını keys.bat dosyasına yaz ve backend'i run_backend.bat ile başlat.")
@@ -453,10 +519,7 @@ const setYears = (a?: number, b?: number) => {
           why,
           exclusionWarning,
         ].filter(Boolean).join("\n"),
-        chips: [...relaxChips,
-          { id: "ui:clear", label: tr("Clear filters and retry", "Filtreleri temizle ve tekrar dene") },
-          { id: "ui:new", label: tr("New chat", "Yeni sohbet") },
-        ],
+        chips: [...relaxChips, { id: "ui:new", label: tr("New chat", "Yeni sohbet") }],
       };
     }
     const msg = errText(e);
@@ -531,6 +594,7 @@ const setYears = (a?: number, b?: number) => {
 
   // ---- recommendation ----
   const run = async (base: Base, soft: Filters, said: string, locked: Filters = filters) => {
+    setItems((xs) => xs.filter((item) => !isNoMatchNotice(item)));
     const resultLang = langRef.current;
     const localize = (en: string, tur: string) => resultLang === "Turkish" ? tur : en;
     lastRun.current = { base, soft, said, locked, lang: resultLang };
@@ -541,10 +605,14 @@ const setYears = (a?: number, b?: number) => {
     let data: RecommendResponse | null = null;
     let failure: unknown = null;
     try {
-      data = await recommend({
+      const response = await recommend({
         ...base, said, filters: soft, locked, exclude_ids: [...shown.current], count,
         lang: resultLang, model: model || undefined, web, archetype: archetype.current,
       });
+      if (!response.picks.length) {
+        throw new ApiError("No matching films", { code: "NO_MATCH" });
+      }
+      data = response;
       const left = 500 - (Date.now() - started);
       if (left > 0) await sleep(left);
     } catch (e) {
@@ -556,7 +624,7 @@ const setYears = (a?: number, b?: number) => {
       setPhase(null);
       setStage("refine"); // what the viewer types next adjusts this search
       const x = explain(failure, { ...soft, ...locked });
-      note(x.text, x.chips);
+      note(x.text, x.chips, isNoMatchError(failure));
       return;
     }
 
@@ -647,30 +715,6 @@ const setYears = (a?: number, b?: number) => {
     push({ kind: "user", text: "🎬 Recommend me a film" });
     void run({ mode: "mood", text: lastTaste.current || DEFAULT_TASTE }, {}, "");
   };
-  const retryClear = async () => {
-    const lr = lastRun.current;
-    if (!lr || busy) return;
-
-    setFilters({});
-    chatState.current = {
-      ...chatState.current,
-      filters: {},
-      moods: [],
-      said: [],
-    };
-
-    lastTaste.current = DEFAULT_TASTE;
-    archetype.current = "";
-    chatState.current.archetype = "";
-
-    await run(
-      { mode: "mood", text: DEFAULT_TASTE },
-      {},
-      "",
-      {}
-    );
-  };
-
   // ---- chat (instant: fixed questions, no LLM) ----
   const chatCall = async (action: "start" | "answer" | "refine" | "pick", text = "", chipId = "") => {
     const pendingQuestionId = action === "start" && text.trim()
@@ -765,13 +809,26 @@ const setYears = (a?: number, b?: number) => {
     if (c.id.startsWith("relax:")) {
       const lr = lastRun.current;
       if (!lr) return;
-      const nextSoft = { ...lr.soft };
-      if (c.id === "relax:era") { delete nextSoft.min_year; delete nextSoft.max_year; }
-      if (c.id === "relax:genre") { delete nextSoft.genres; delete nextSoft.genres_all; }
-      void run(lr.base, nextSoft, lr.said, lr.locked);
+      const nextFilters = { ...lr.soft, ...lr.locked };
+      if (c.id === "relax:era") {
+        delete nextFilters.min_year;
+        delete nextFilters.max_year;
+      } else if (c.id.startsWith("relax:mood-genre:")) {
+        const genre = decodeURIComponent(c.id.slice("relax:mood-genre:".length));
+        nextFilters.mood_genres = nextFilters.mood_genres?.filter((item) => item !== genre);
+        if (!nextFilters.mood_genres?.length) delete nextFilters.mood_genres;
+      } else if (c.id.startsWith("relax:genre:")) {
+        const genre = decodeURIComponent(c.id.slice("relax:genre:".length));
+        nextFilters.genres = nextFilters.genres?.filter((item) => item !== genre);
+        if (!nextFilters.genres?.length) {
+          delete nextFilters.genres;
+          delete nextFilters.genres_all;
+        }
+      }
+      syncFilters(nextFilters);
+      void run(lr.base, nextFilters, lr.said, nextFilters);
       return;
     }
-    if (c.id === "ui:clear") return void retryClear();
     if (c.id === "ui:new") return void startMode("new");
     sendText(c.label, c);
   };
@@ -820,7 +877,7 @@ const setYears = (a?: number, b?: number) => {
     lastRun.current = data.lastRun;
 
     setActiveChatId(chatId);
-    setItems(data.items);
+    setItems(hideNoMatchAlongsideResults(data.items));
     setFilters(data.filters);
     setCount(data.count);
     setWeb(data.web);

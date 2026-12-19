@@ -43,7 +43,7 @@ class TestFilterRelaxation(unittest.TestCase):
             self.assertEqual(dropped, [])
             self.assertEqual(search.call_count, 1)
 
-    def test_soft_filters_can_be_relaxed(self):
+    def test_preference_filters_are_not_automatically_relaxed(self):
         filters = {
             "genres": ["Comedy"],
             "min_year": 2011
@@ -55,10 +55,11 @@ class TestFilterRelaxation(unittest.TestCase):
             )
 
             self.assertEqual(candidates, [])
-            self.assertEqual(dropped, ["genres", "min_year"])
-            self.assertEqual(search.call_count, 3)
+            self.assertEqual(dropped, [])
+            self.assertEqual(search.call_count, 1)
+            self.assertEqual(filters, search.call_args.args[1])
 
-    def test_mixed_locked_and_soft_filters(self):
+    def test_mixed_filters_are_not_automatically_relaxed(self):
         filters = {
             "genres": ["Comedy"],
             "min_year": 2011,
@@ -69,12 +70,14 @@ class TestFilterRelaxation(unittest.TestCase):
         locked = {"min_year", "max_runtime", "min_rating"}
 
         with patch.object(rec, "search", return_value=[]) as search:
-            _, dropped, _, _ = rec.gather(
+            candidates, dropped, _, _ = rec.gather(
                 None, filters, locked, set(), 3, False
             )
 
-            self.assertEqual(dropped, ["genres"])
-            self.assertEqual(search.call_count, 2)
+            self.assertEqual(candidates, [])
+            self.assertEqual(dropped, [])
+            self.assertEqual(search.call_count, 1)
+            self.assertEqual(filters, search.call_args.args[1])
 
     def test_enough_results_no_relaxation(self):
         films = [

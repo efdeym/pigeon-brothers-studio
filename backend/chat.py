@@ -1324,7 +1324,7 @@ def merge(base: dict, new: dict) -> dict:
         if k == "required_themes":
             out[k] = sorted(set(v))
         elif k in (
-            "genres", "exclude_genres", "exclude_themes", "exclude_collections",
+            "mood_genres", "genres", "exclude_genres", "exclude_themes", "exclude_collections",
             "exclude_countries", "exclude_persons", "exclude_people", "persons", "directors",
         ):
             out[k] = sorted(set(out.get(k, [])) | set(v))
@@ -1389,6 +1389,11 @@ def merge(base: dict, new: dict) -> dict:
     excluded -= new_included
     excluded |= new_excluded
     included -= excluded
+    mood_genres = set(out.get("mood_genres", [])) - excluded
+    if mood_genres:
+        out["mood_genres"] = sorted(mood_genres)
+    else:
+        out.pop("mood_genres", None)
 
     if included:
         out["genres"] = sorted(included)
@@ -1415,10 +1420,15 @@ def describe(new: dict, old: dict, tr: bool, unsupported=None, rating_source=Non
 
     if ch("max_cert"):
         parts.append(f"yaş sınırı en fazla {new['max_cert']}" if tr else f"age rating up to {new['max_cert']}")
+    if ch("mood_genres"):
+        names = ", ".join(
+            GENRE_TR.get(x, x) if tr else x for x in new["mood_genres"]
+        )
+        parts.append(("ruh hâli türü: " if tr else "mood genre: ") + names)
     if ch("genres"):
         sep = " + " if new.get("genres_all") else ", "
         names = sep.join((GENRE_TR.get(x, x) if tr else x) for x in new["genres"])
-        parts.append(("tür: " if tr else "genre: ") + names)
+        parts.append(("seçilen tür: " if tr else "selected genre: ") + names)
     if ch("exclude_genres"):
         parts.append(f"{_g(new['exclude_genres'], tr)} olmasın" if tr else f"no {_g(new['exclude_genres'], tr)}")
     if ch("exclude_themes"):
@@ -1660,11 +1670,20 @@ def _resolve_person(query: str) -> tuple[str | None, str | None]:
     return (None, candidate_keys[close[0]]) if close else (None, None)
 
 
-def _add_mood(st: dict, mood_id: str) -> None:
+def _add_mood(
+    st: dict,
+    mood_id: str,
+    set_archetype: bool = True,
+    add_genre: bool = False,
+) -> None:
     if mood_id in MOOD_TASTE and MOOD_TASTE[mood_id] not in st["moods"]:
         st["moods"].append(MOOD_TASTE[mood_id])
 
-    if mood_id in MOOD_ARCH:
+    genre = MOOD_GENRES.get(mood_id)
+    if add_genre and genre and genre not in st["filters"].get("exclude_genres", []):
+        st["filters"] = merge(st["filters"], {"mood_genres": [genre]})
+
+    if set_archetype and mood_id in MOOD_ARCH:
         st["archetype"] = MOOD_ARCH[mood_id]
 
 
@@ -1769,7 +1788,9 @@ def absorb(
         chip = next((c for c in CHIPS.get(slot, []) + CHIPS["refine"] if c[0] == chip_id), None)
         if chip:
             slot_satisfied = True
-            if chip[3]:
+            if chip_id in MOOD_TASTE:
+                _add_mood(st, chip_id, set_archetype=False, add_genre=True)
+            elif chip[3]:
                 st["moods"].append(chip[3])
             st["filters"] = merge(st["filters"], chip[4])
             if chip_id in MOOD_ARCH and not st["archetype"]:
@@ -1941,7 +1962,13 @@ def absorb(
                     st["archetype"] = ""
 
             for mid in parsed["moods"]:
-                _add_mood(st, mid)
+                mood_genre = MOOD_GENRES.get(mid)
+                _add_mood(
+                    st,
+                    mid,
+                    add_genre=slot == "mood"
+                    and mood_genre not in parsed["filters"].get("genres", []),
+                )
                 mood_given = True
             if parsed["hits"] or parsed["filters"] or parsed["clear"] or parsed["unsupported"]:
                 found = True

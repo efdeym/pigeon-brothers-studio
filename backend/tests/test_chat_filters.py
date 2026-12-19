@@ -72,6 +72,16 @@ class ChatFilterTests(unittest.TestCase):
         self.assertTrue(found)
         self.assertEqual(["Science Fiction"], state["filters"]["genres"])
 
+    def test_mood_genre_is_preserved_separately_from_selected_genre(self):
+        state = state_for("mood")
+        self.assertTrue(chat.absorb(state, "", "laugh", GENRES, False))
+        self.assertEqual(["Comedy"], state["filters"]["mood_genres"])
+
+        state["slot"] = "genre"
+        self.assertTrue(chat.absorb(state, "Thriller", "", GENRES, False))
+        self.assertEqual(["Comedy"], state["filters"]["mood_genres"])
+        self.assertEqual(["Thriller"], state["filters"]["genres"])
+
     def test_avoided_genre_becomes_exclude_filter(self):
         state, found = self.absorb("genre", "Korku olmasın")
         self.assertTrue(found)

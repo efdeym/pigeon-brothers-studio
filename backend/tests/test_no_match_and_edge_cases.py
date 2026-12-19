@@ -68,7 +68,7 @@ class NoMatchAndEdgeCaseTests(unittest.TestCase):
         asyncio.run(main.app(scope, receive, send))
         return messages
 
-    def test_iceland_1950_animation_relaxes_soft_filters_but_keeps_country(self):
+    def test_iceland_1950_animation_keeps_all_filters_when_no_match(self):
         item = candidate("iceland-scifi")
 
         def search(_vec, filters, exclude, k):
@@ -89,11 +89,10 @@ class NoMatchAndEdgeCaseTests(unittest.TestCase):
                 use_web=False,
             )
 
-        self.assertEqual(["iceland-scifi"], [item["id"] for item in found])
-        self.assertEqual(["genres"], dropped)
-        self.assertEqual("IS", found[0]["countries"])
+        self.assertEqual([], found)
+        self.assertEqual([], dropped)
 
-    def test_no_match_after_relaxation_still_returns_http_404(self):
+    def test_no_match_returns_http_404_without_relaxing_filters(self):
         item = candidate("us-animation", country="US", genres="Animation")
         observed = {}
         real_gather = rec.gather
@@ -151,7 +150,7 @@ class NoMatchAndEdgeCaseTests(unittest.TestCase):
             payload,
         )
 
-    def test_no_match_error_preserves_relaxation_details(self):
+    def test_api_rejects_unexpected_automatic_filter_relaxation(self):
         body = main.RecommendIn(
             mode="mood",
             text="a highly specific request",
@@ -169,16 +168,7 @@ class NoMatchAndEdgeCaseTests(unittest.TestCase):
             with self.assertRaises(main.HTTPException) as raised:
                 main.recommend(body)
 
-        self.assertEqual(404, raised.exception.status_code)
-        self.assertEqual(
-            {
-                "code": "NO_MATCH",
-                "web": "off",
-                "relaxed": True,
-                "dropped": ["genres", "min_year"],
-            },
-            raised.exception.detail,
-        )
+        self.assertEqual(500, raised.exception.status_code)
 
 
 if __name__ == "__main__":

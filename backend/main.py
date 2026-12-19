@@ -59,6 +59,7 @@ class Filters(BaseModel):
     min_year: int | None = None
     max_year: int | None = None
     min_rating: float | None = None
+    mood_genres: list[str] = []
     genres: list[str] = []
     exclude_genres: list[str] = []
     exclude_themes: list[str] = []
@@ -457,6 +458,12 @@ def recommend(body: RecommendIn):
         print(f"[PERF] Candidates: {len(cands)}", flush=True)
         print(f"[PERF] Web used: {used_web}", flush=True)
         print(f"[PERF] Web status: {web_note}", flush=True)
+        if dropped:
+            logger.error("Recommendation search attempted to relax filters: %s", dropped)
+            raise HTTPException(
+                500,
+                "Recommendation search attempted to relax filters unexpectedly.",
+            )
 
     except HTTPException:
         raise
@@ -494,8 +501,9 @@ def recommend(body: RecommendIn):
                 "required_themes": filters["required_themes"],
                 "web": web_note,
                 "relaxable": [
-                    "genres", "min_year", "max_year", "country", "countries", "max_cert",
-                    "max_runtime", "min_rating", "person",
+                    key
+                    for key in ("mood_genres", "genres", "min_year", "max_year")
+                    if key in filters
                 ],
             })
         raise HTTPException(404, {
@@ -542,8 +550,6 @@ def recommend(body: RecommendIn):
         print(f"[PERF] Explanation generation: {elapsed:.2f}s", flush=True)
 
     effective_filters = dict(filters)
-    for key in dropped:
-        effective_filters.pop(key, None)
     has_local_index = rec._local_tmdb_ids() is not None
     final_filter_started = time.perf_counter()
     picks = [

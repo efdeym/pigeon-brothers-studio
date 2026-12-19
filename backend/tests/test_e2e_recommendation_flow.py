@@ -459,7 +459,7 @@ class EndToEndRecommendationFlowTests(unittest.TestCase):
                 self.assertEqual(7.0, trace["filters_seen"][0]["min_rating"])
                 self.assertEqual(["good-rated"], [pick["id"] for pick in result["picks"]])
 
-    def test_05_runtime_soft_limit_relaxes_after_too_few_matches(self):
+    def test_05_runtime_limit_stays_active_after_too_few_matches(self):
         chat_result, history = self.converse({"extra": ("En fazla 90 dakika", "")})
         catalog = [
             film("runtime-90", "Ninety Minutes", runtime=90),

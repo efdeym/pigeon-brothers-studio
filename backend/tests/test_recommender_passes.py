@@ -78,6 +78,11 @@ class PassesFilterTests(unittest.TestCase):
     def test_genre_mismatch_fails(self):
         self.check_passes(False, movie(), {"genres": ["Horror"]})
 
+    def test_mood_genre_and_selected_genre_are_both_required(self):
+        filters = {"mood_genres": ["Comedy"], "genres": ["Thriller"]}
+        self.check_passes(False, movie(genres="Thriller"), filters)
+        self.check_passes(True, movie(genres="Comedy|Thriller"), filters)
+
     def test_arthouse_requires_rating_vote_floor_and_excludes_mainstream_family(self):
         filters = {"arthouse": True}
         base = {

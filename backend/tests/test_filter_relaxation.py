@@ -86,7 +86,7 @@ class FilterRelaxationTests(unittest.TestCase):
         self.assertEqual([], dropped)
         self.assertFalse(used_web)
 
-    def test_soft_relaxation_uses_declared_order_and_dropped_names(self):
+    def test_filters_are_not_relaxed_when_candidates_are_insufficient(self):
         titles = [candidate("movie-1")]
         observed_filters = []
 
@@ -108,26 +108,22 @@ class FilterRelaxationTests(unittest.TestCase):
                 [0.0], filters, {"min_rating", "min_year"}, set(),
                 need=2, use_web=False,
             )
-        self.assertEqual(["genres", "max_year"], dropped)
-        self.assertEqual(["movie-1", "movie-2"], [item["id"] for item in found])
+        self.assertEqual(["movie-1"], [item["id"] for item in found])
+        self.assertEqual([], dropped)
         self.assertEqual(
-            ["genres", "min_year", "max_year"],
-            [key for key in rec.SOFT],
-        )
-        self.assertEqual(
-            {"min_rating", "max_runtime", "min_year"},
-            set(observed_filters[-1]),
+            [filters],
+            observed_filters,
         )
 
-    def test_chat_genre_request_relaxes_when_no_matches_exist(self):
+    def test_chat_genre_request_stays_active_when_no_matches_exist(self):
         titles = [candidate("movie-comedy", genres="Comedy")]
         with patch.object(rec, "search", side_effect=self.catalog_search(titles)):
             found, dropped, _, _ = rec.gather(
                 [0.0], {"genres": ["Science Fiction"]}, set(), set(),
                 need=1, use_web=False,
             )
-        self.assertEqual(["genres"], dropped)
-        self.assertEqual(["movie-comedy"], [item["id"] for item in found])
+        self.assertEqual([], dropped)
+        self.assertEqual([], found)
 
     def test_panel_locked_runtime_is_not_relaxed(self):
         titles = [candidate("movie-long", genres="Comedy")]
@@ -180,7 +176,7 @@ class FilterRelaxationTests(unittest.TestCase):
         self.assertEqual([], found)
         self.assertEqual([], dropped)
 
-    def test_excluded_horror_never_returns_when_soft_filters_relax(self):
+    def test_excluded_horror_and_requested_genre_stay_active(self):
         titles = [candidate("movie-horror", genres="Horror")]
         with patch.object(rec, "search", side_effect=self.catalog_search(titles)):
             found, dropped, _, _ = rec.gather(
@@ -192,7 +188,7 @@ class FilterRelaxationTests(unittest.TestCase):
                 use_web=False,
             )
         self.assertEqual([], found)
-        self.assertEqual(["genres"], dropped)
+        self.assertEqual([], dropped)
 
     def recommend_with_mocked_pipeline(self, body, gather_result):
         chosen = list(gather_result[0][:1])
@@ -216,14 +212,18 @@ class FilterRelaxationTests(unittest.TestCase):
             result = main.recommend(body)
         return result, gather
 
-    def test_api_relaxed_and_dropped_match_gather_output(self):
-        body = main.RecommendIn(mode="mood", text="test taste", count=1)
-        candidate_result = candidate("movie-1")
-        result, _ = self.recommend_with_mocked_pipeline(
-            body, ([candidate_result], ["genres", "min_year"], False, "off")
+    def test_api_fails_closed_if_search_reports_relaxed_filters(self):
+        body = main.RecommendIn(
+            mode="mood",
+            text="test taste",
+            count=1,
+            filters=main.Filters(genres=["Comedy"], min_year=2000),
         )
-        self.assertTrue(result["relaxed"])
-        self.assertEqual(["genres", "min_year"], result["dropped"])
+        with self.assertRaises(main.HTTPException) as raised:
+            self.recommend_with_mocked_pipeline(
+                body, ([candidate("movie-1")], ["genres"], False, "off")
+            )
+        self.assertEqual(500, raised.exception.status_code)
 
     def test_api_does_not_claim_relaxation_when_no_filters_dropped(self):
         body = main.RecommendIn(mode="mood", text="test taste", count=1)
@@ -246,7 +246,7 @@ class FilterRelaxationTests(unittest.TestCase):
         )
 
         self.assertEqual("Turkish", self.last_choose.call_args.args[4])
-        self.assertEqual("Turkish", self.last_localize.call_args.args[1])
+        self.last_localize.assert_not_called()
         self.assertEqual("Turkish", self.last_card.call_args.kwargs["lang"])
         self.assertEqual({}, gather.call_args.args[1])
         self.assertNotIn("country", gather.call_args.args[1])
@@ -565,7 +565,7 @@ class FilterRelaxationTests(unittest.TestCase):
         self.assertEqual(actors, gather.call_args.args[1]["persons"])
         self.assertTrue(gather.call_args.args[1]["persons_all"])
 
-    def test_turkish_response_language_does_not_add_country_and_theme_no_match_is_explicit(self):
+    def test_theme_no_match_only_offers_safe_filters_for_relaxation(self):
         body = main.RecommendIn(
             mode="mood",
             text="romantic comedy Christmas",
@@ -575,6 +575,10 @@ class FilterRelaxationTests(unittest.TestCase):
                 genres=["Comedy", "Romance"],
                 genres_all=True,
                 required_themes=["yilbasi"],
+                min_year=1990,
+                country="US",
+                person="Robert Pattinson",
+                person_role="cast",
             ),
         )
         output = io.StringIO()
@@ -587,13 +591,18 @@ class FilterRelaxationTests(unittest.TestCase):
                 main.recommend(body)
 
         effective = gather.call_args.args[1]
-        self.assertNotIn("country", effective)
+        self.assertEqual("US", effective["country"])
+        self.assertEqual("Robert Pattinson", effective["person"])
         self.assertEqual(["yilbasi"], effective["required_themes"])
         self.assertEqual(["Comedy", "Romance"], effective["genres"])
         self.assertEqual("THEME_NO_MATCH", raised.exception.detail["code"])
         self.assertIn("genres", raised.exception.detail["relaxable"])
+        self.assertIn("min_year", raised.exception.detail["relaxable"])
+        self.assertNotIn("country", raised.exception.detail["relaxable"])
+        self.assertNotIn("person", raised.exception.detail["relaxable"])
         self.assertIn('"required_themes": ["yilbasi"]', output.getvalue())
-        self.assertNotIn('"country"', output.getvalue())
+        self.assertIn('"country": "US"', output.getvalue())
+        self.assertIn('"person": "Robert Pattinson"', output.getvalue())
 
     def test_local_search_failure_maps_to_service_unavailable(self):
         body = main.RecommendIn(mode="mood", text="test taste", count=1)

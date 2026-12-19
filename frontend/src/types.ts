@@ -42,6 +42,7 @@ export interface Filters {
   min_year?: number;
   max_year?: number;
   min_rating?: number;
+  mood_genres?: string[];
   genres?: string[];
   genres_all?: boolean;
   exclude_genres?: string[];
