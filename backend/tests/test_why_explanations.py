@@ -451,8 +451,8 @@ class WhyExplanationTests(unittest.TestCase):
                 "two films", "", [spanish, windfall], "mock", "English", 2
             )
 
-        self.assertEqual(["Windfall", "The Spanish Apartment"], [p["title"] for p in picks])
-        windfall_entry, spanish_entry = intro.split(": ", 1)[1].rstrip(".").split(" | ")
+        self.assertEqual(["The Spanish Apartment", "Windfall"], [p["title"] for p in picks])
+        spanish_entry, windfall_entry = intro.split(": ", 1)[1].rstrip(".").split(" | ")
         self.assertIn("Windfall (2022)", windfall_entry)
         self.assertIn("Charlie McDowell", windfall_entry)
         self.assertNotIn("Cédric Klapisch", windfall_entry)

@@ -5,6 +5,7 @@ import json
 import logging
 import random
 import time
+import threading
 
 import ollama
 from fastapi import FastAPI, HTTPException, Query
@@ -27,6 +28,30 @@ app.add_middleware(
     allow_headers=["*"],
 )
 db.init()
+
+
+@app.on_event("startup")
+def warm_up_ollama():
+    try:
+        rec.index()
+    except Exception as err:
+        logger.warning("Film index warm-up skipped: %s", err)
+
+    def _warm():
+        try:
+            model = rec.pick_model()
+            if model:
+                ollama.chat(
+                    model=model,
+                    messages=[{"role": "user", "content": "Reply with OK."}],
+                    options={"num_predict": 2, "temperature": 0},
+                    keep_alive=KEEP_ALIVE,
+                )
+            ollama.embed(model=EMBED_MODEL, input="warm up")
+        except Exception as err:
+            logger.warning("Ollama warm-up skipped: %s", err)
+
+    threading.Thread(target=_warm, name="ollama-warmup", daemon=True).start()
 
 
 class Filters(BaseModel):
@@ -91,6 +116,12 @@ class ChatIn(BaseModel):
     flow: str = "normal"           # normal | undecided
     lang: str = ""
     ui_filters: Filters = Filters()
+
+
+class LocalizeIn(BaseModel):
+    picks: list[dict]
+    lang: str
+    model: str | None = None
 
 
 class FeedbackIn(BaseModel):
@@ -199,9 +230,15 @@ def ai_check(model: str | None = None):
 @app.post("/api/chat")
 def chat_endpoint(body: ChatIn):
     lang = rec.detect_lang(body.text) or body.lang or "English"
+    started = time.perf_counter()
     try:
-        return chat.run(body.action, body.text, body.chip_id, body.state, lang,
-                        active(body.ui_filters), body.flow, strict_structured=True)
+        response = chat.run(body.action, body.text, body.chip_id, body.state, lang,
+                            active(body.ui_filters), body.flow, strict_structured=True)
+        print(
+            f"[PERF] Chat request total: {time.perf_counter() - started:.2f}s",
+            flush=True,
+        )
+        return response
     except chat.StructuredFilterError as err:
         logger.exception("Structured chat filter extraction failed")
         detail = (
@@ -220,12 +257,33 @@ def chat_endpoint(body: ChatIn):
         raise HTTPException(500, detail) from None
 
 
+@app.post("/api/localize")
+def localize(body: LocalizeIn):
+    if body.lang != "Turkish":
+        return {"picks": body.picks}
+    model = rec.pick_model(body.model)
+    if not model:
+        raise HTTPException(503, "No chat model found for Turkish localization")
+    started = time.perf_counter()
+    try:
+        picks = rec.localize_picks(body.picks, body.lang, model)
+    except RuntimeError as err:
+        raise HTTPException(503, "Recommendation card localization failed") from err
+    print(
+        f"[PERF] Card translation: {time.perf_counter() - started:.2f}s",
+        flush=True,
+    )
+    return {"picks": picks}
+
+
 @app.post("/api/recommend")
 def recommend(body: RecommendIn):
     total_start = time.perf_counter()
+    stage_timings: dict[str, float] = {}
 
     t = time.perf_counter()
     model = rec.pick_model(body.model)
+    stage_timings["model_selection"] = time.perf_counter() - t
     print(f"[PERF] Model selection: {time.perf_counter() - t:.2f}s", flush=True)
     print(f"[PERF] Selected model: {model}", flush=True)
     if not model:
@@ -288,11 +346,15 @@ def recommend(body: RecommendIn):
             raise HTTPException(400, "Empty request")
         t = time.perf_counter()
         english = rec.to_english(query, model)[-600:]
-        print(f"[PERF] Translation: {time.perf_counter() - t:.2f}s", flush=True)
+        elapsed = time.perf_counter() - t
+        stage_timings["translation"] = elapsed
+        print(f"[PERF] Translation: {elapsed:.2f}s", flush=True)
 
         t = time.perf_counter()
         vec = rec.embed_query(english)
-        print(f"[PERF] Embedding: {time.perf_counter() - t:.2f}s", flush=True)
+        elapsed = time.perf_counter() - t
+        stage_timings["embedding"] = elapsed
+        print(f"[PERF] Embedding: {elapsed:.2f}s", flush=True)
 
     exclude = set(body.exclude_ids) | db.excluded_ids()
     excluded_movies_fn = getattr(db, "excluded_movies", None)
@@ -300,6 +362,7 @@ def recommend(body: RecommendIn):
     unresolved_collections = []
     unresolved_people = []
     exclusion_suggestions: dict[str, str] = {}
+    validation_started = time.perf_counter()
     try:
         for collection_name in filters.get("exclude_collections", []):
             try:
@@ -342,6 +405,7 @@ def recommend(body: RecommendIn):
                     exclusion_suggestions[person_name] = res["suggestion"]
         if "exclude_people" in filters:
             filters["exclude_people"] = resolved_people
+        stage_timings["exclusion_validation"] = time.perf_counter() - validation_started
     except Exception as err:
         logger.exception("Recommendation exclusion validation failed")
         detail = (
@@ -361,6 +425,7 @@ def recommend(body: RecommendIn):
 
     try:
         t = time.perf_counter()
+        search_timings, perf_token = rec.start_performance()
 
         gather_args = (
             vec, filters, locked_keys, exclude, body.count,
@@ -371,18 +436,24 @@ def recommend(body: RecommendIn):
             + json.dumps(filters, ensure_ascii=False, sort_keys=True),
             flush=True,
         )
-        if excluded_movies:
-            cands, dropped, used_web, web_note = rec.gather(
-                *gather_args,
-                k=max(8, body.count * 2),
-                excluded_movies=excluded_movies,
-            )
-        else:
-            cands, dropped, used_web, web_note = rec.gather(
-                *gather_args, k=max(8, body.count * 2)
-            )
+        try:
+            if excluded_movies:
+                cands, dropped, used_web, web_note = rec.gather(
+                    *gather_args,
+                    k=max(8, body.count * 2),
+                    excluded_movies=excluded_movies,
+                )
+            else:
+                cands, dropped, used_web, web_note = rec.gather(
+                    *gather_args, k=max(8, body.count * 2)
+                )
+        finally:
+            rec.stop_performance(perf_token)
 
-        print(f"[PERF] Film search: {time.perf_counter() - t:.2f}s", flush=True)
+        elapsed = time.perf_counter() - t
+        stage_timings.update(search_timings)
+        stage_timings["candidate_search"] = elapsed
+        print(f"[PERF] Film search: {elapsed:.2f}s", flush=True)
         print(f"[PERF] Candidates: {len(cands)}", flush=True)
         print(f"[PERF] Web used: {used_web}", flush=True)
         print(f"[PERF] Web status: {web_note}", flush=True)
@@ -434,6 +505,7 @@ def recommend(body: RecommendIn):
             "dropped": dropped,
         })
 
+    explanation_started = time.perf_counter()
     if body.fast_swap:
         intro = ""
         picks = []
@@ -451,10 +523,11 @@ def recommend(body: RecommendIn):
                 pick.get("overview") or ""
             )
             picks.append(pick)
+        stage_timings["explanation_generation"] = (
+            time.perf_counter() - explanation_started
+        )
 
     else:
-        t = time.perf_counter()
-
         intro, picks = rec.choose(
             english,
             said,
@@ -464,18 +537,29 @@ def recommend(body: RecommendIn):
             body.count
         )
 
-        print(f"[PERF] AI selection: {time.perf_counter() - t:.2f}s", flush=True)
+        elapsed = time.perf_counter() - explanation_started
+        stage_timings["explanation_generation"] = elapsed
+        print(f"[PERF] Explanation generation: {elapsed:.2f}s", flush=True)
 
     effective_filters = dict(filters)
     for key in dropped:
         effective_filters.pop(key, None)
     has_local_index = rec._local_tmdb_ids() is not None
+    final_filter_started = time.perf_counter()
     picks = [
         pick for pick in picks
         if pick.get("source") != "web"
         and rec.passes(pick, effective_filters)
         and (not has_local_index or rec.is_in_local_catalog(pick))
     ]
+    stage_timings["final_filter_validation"] = (
+        time.perf_counter() - final_filter_started
+    )
+    print(
+        "[PERF] Final filter validation: "
+        f"{stage_timings['final_filter_validation']:.2f}s",
+        flush=True,
+    )
     if not picks:
         if (
             effective_filters.get("persons")
@@ -495,18 +579,46 @@ def recommend(body: RecommendIn):
             "relaxed": bool(dropped),
             "dropped": dropped,
         })
-    try:
-        picks = rec.localize_picks(picks, lang, model)
-    except RuntimeError as err:
-        message = (
-            "Türkçe film özeti hazırlanamadı. Lütfen tekrar deneyin."
-            if lang == "Turkish" else "Film text could not be localized. Please try again."
+    print(
+        "[PERF] Turkish overview translation deferred until after cards render",
+        flush=True,
+    )
+
+    card_started = time.perf_counter()
+    cards = [
+        rec.card(
+            p,
+            i,
+            required_actor=effective_filters["person"]
+            if effective_filters.get("person_role") == "cast"
+            and not effective_filters.get("persons") else None,
+            lang=lang,
+            **(
+                {"required_actors": effective_filters["persons"]}
+                if effective_filters.get("person_role") == "cast"
+                and effective_filters.get("persons")
+                and effective_filters.get("persons_all", True)
+                else {}
+            ),
         )
-        raise HTTPException(503, message) from err
+        for i, p in enumerate(picks)
+    ]
+    stage_timings["card_serialization"] = time.perf_counter() - card_started
 
     intro = rec.intro_for_picks(picks, lang)
-
-    print(f"[PERF] Before response: {time.perf_counter() - total_start:.2f}s", flush=True)
+    stage_timings["total"] = time.perf_counter() - total_start
+    sortable_stages = {
+        name: seconds
+        for name, seconds in stage_timings.items()
+        if name not in {"total", "candidate_search", "tmdb_request"}
+    }
+    slowest = sorted(sortable_stages.items(), key=lambda item: item[1], reverse=True)[:3]
+    print(
+        "[PERF] Slowest 3: "
+        + ", ".join(f"{name}={seconds:.2f}s" for name, seconds in slowest),
+        flush=True,
+    )
+    print(f"[PERF] Total recommendation: {stage_timings['total']:.2f}s", flush=True)
     return {
         "archetype": archetype or vibes.DEFAULT_ARCHETYPE,
         "intro": intro,
@@ -514,24 +626,7 @@ def recommend(body: RecommendIn):
         "dropped": dropped,
         "used_web": used_web,
         "query": english,
-        "picks": [
-            rec.card(
-                p,
-                i,
-                required_actor=effective_filters["person"]
-                if effective_filters.get("person_role") == "cast"
-                and not effective_filters.get("persons") else None,
-                lang=lang,
-                **(
-                    {"required_actors": effective_filters["persons"]}
-                    if effective_filters.get("person_role") == "cast"
-                    and effective_filters.get("persons")
-                    and effective_filters.get("persons_all", True)
-                    else {}
-                ),
-            )
-            for i, p in enumerate(picks)
-        ],
+        "picks": cards,
         "ticket": {
             "date": datetime.date.today().isoformat(),
             "seat": f"ROW: {random.choice('ABCDEFGH')} - SEAT: {random.randint(1, 24)}",

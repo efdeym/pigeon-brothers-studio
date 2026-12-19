@@ -13,6 +13,7 @@ import {
   getModels,
   getWatchlist,
   recommend,
+  localizePicks,
   sendChat,
   sendFeedback,
 } from "./api";
@@ -85,6 +86,7 @@ function describeFilters(f: Filters, tr: boolean): string {
   }
   if (f.person) parts.push(f.person);
   if (f.persons?.length) parts.push(f.persons.join(f.persons_all === false ? " / " : " + "));
+  if (f.exclude_persons?.length) parts.push(`${tr ? "excluded actor" : "excluding actors"}: ${f.exclude_persons.join(", ")}`);
   if (f.directors?.length) parts.push(`${tr ? "yönetmen" : "directors"}: ${f.directors.join(", ")}`);
   if (f.max_cert) parts.push(`${tr ? "yaş sınırı ≤" : "age ≤"} ${f.max_cert}`);
   if (f.max_runtime) parts.push(`≤ ${f.max_runtime} ${tr ? "dk" : "min"}`);
@@ -103,6 +105,17 @@ const DROP_LABEL: Record<string, [string, string]> = {
 };
 const ALL_SLOTS = ["mood", "age", "genre", "person", "era", "country", "extra"];
 const DEFAULT_TASTE = "a well-loved, highly rated film";
+const moodQuestion = (lang: Lang): Extract<ItemBody, { kind: "bot" }> => ({
+  kind: "bot",
+  text: lang === "Turkish" ? "Bu akşam nasıl bir ruh halindesin?" : "What mood are you in tonight?",
+  chips: [
+    { id: "laugh", label: lang === "Turkish" ? "😂 Güldür beni" : "😂 Make me laugh" },
+    { id: "cry", label: lang === "Turkish" ? "😢 Biraz ağlat" : "😢 A little cry" },
+    { id: "thrill", label: lang === "Turkish" ? "😱 Heyecanlandır" : "😱 Edge of my seat" },
+    { id: "romance", label: lang === "Turkish" ? "💕 Romantik olsun" : "💕 Romantic" },
+    { id: "mind", label: lang === "Turkish" ? "🧠 Kafa karıştırsın" : "🧠 Mind-bending" },
+  ],
+});
 
 function Bubble({ who, children }: { who: "bot" | "user"; children: React.ReactNode }) {
   return (
@@ -420,18 +433,11 @@ const setYears = (a?: number, b?: number) => {
     }
     if (d?.code === "NO_MATCH") {
       const w = d.web ?? "";
-      const dropped = Array.isArray(d.dropped) ? d.dropped : [];
-      const droppedNames = dropped
-        .map((key) => (DROP_LABEL[key] ? tr(DROP_LABEL[key][0], DROP_LABEL[key][1]) : key))
-        .join(", ");
-      const effectiveFilters = { ...active };
-      dropped.forEach((key) => { delete effectiveFilters[key as keyof Filters]; });
-      const relaxedMessage = d.relaxed && droppedNames
-        ? tr(
-          `I loosened ${droppedNames}, but still couldn't find a match.`,
-          `Yeterli sonuç bulamadığım için şu filtreleri gevşettim: ${droppedNames}. Yine de uygun film bulamadım.`,
-        )
-        : "";
+      const effectiveFilters = active;
+      const relaxChips: Chip[] = [
+        ...(active.min_year || active.max_year ? [{ id: "relax:era", label: tr("Remove year filter", "1990'lar filtresini kaldır") }] : []),
+        ...(active.genres?.length ? [{ id: "relax:genre", label: tr("Remove genre filter", "Komedi filtresini kaldır") }] : []),
+      ];
       const why =
         w === "off" ? tr("Internet search is switched off (checkbox in the filters).", "İnternet araması kapalı (filtrelerdeki kutu).")
         : w === "no_key" ? tr("Internet search is on, but the backend has no TMDB key. Put your key in keys.bat and start the backend with run_backend.bat.", "İnternet araması açık ama backend'de TMDB anahtarı yok. Anahtarını keys.bat dosyasına yaz ve backend'i run_backend.bat ile başlat.")
@@ -444,11 +450,10 @@ const setYears = (a?: number, b?: number) => {
         text: [
           tr("No film matches all your filters.", "Filtrelerinin hepsine uyan film bulamadım."),
           fl && tr(`Active filters: ${fl}.`, `Etkin filtreler: ${fl}.`),
-          relaxedMessage,
           why,
           exclusionWarning,
         ].filter(Boolean).join("\n"),
-        chips: [
+        chips: [...relaxChips,
           { id: "ui:clear", label: tr("Clear filters and retry", "Filtreleri temizle ve tekrar dene") },
           { id: "ui:new", label: tr("New chat", "Yeni sohbet") },
         ],
@@ -547,6 +552,7 @@ const setYears = (a?: number, b?: number) => {
     }
     audio.loop("popcorn", false);
     if (!data) {
+      setItems(xs => xs.filter(item => item.kind !== "results"));
       setPhase(null);
       setStage("refine"); // what the viewer types next adjusts this search
       const x = explain(failure, { ...soft, ...locked });
@@ -577,7 +583,24 @@ const setYears = (a?: number, b?: number) => {
       ));
     });
     if (data.used_web) note(localize("I also searched the internet (TMDB) for this.", "Bunun için internette de (TMDB) aradım."));
-    push({ kind: "results", data, lang: resultLang });
+    const resultItemId = push({ kind: "results", data, lang: resultLang });
+    if (resultLang === "Turkish") {
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          void localizePicks(data.picks, model || undefined)
+            .then((picks) => {
+              setItems((xs) => xs.map((item) =>
+                item.id === resultItemId && item.kind === "results"
+                  ? { ...item, data: { ...item.data, picks } }
+                  : item
+              ));
+            })
+            .catch((error: unknown) => {
+              console.error("Could not localize recommendation cards", error);
+            });
+        });
+      });
+    }
 
       push({
         kind: "bot",
@@ -650,6 +673,9 @@ const setYears = (a?: number, b?: number) => {
 
   // ---- chat (instant: fixed questions, no LLM) ----
   const chatCall = async (action: "start" | "answer" | "refine" | "pick", text = "", chipId = "") => {
+    const pendingQuestionId = action === "start" && text.trim()
+      ? push(moodQuestion(langRef.current))
+      : null;
     setThinking(true);
     try {
       const res = await sendChat({
@@ -673,7 +699,15 @@ const setYears = (a?: number, b?: number) => {
 
       lastTaste.current = res.taste;
       res.exclude_ids.forEach((id) => shown.current.add(id));
-      if (res.reply) push({ kind: "bot", text: res.reply, chips: res.ready ? undefined : res.chips });
+      if (res.reply) {
+        const reply: ItemBody = {
+          kind: "bot",
+          text: res.reply,
+          chips: res.ready ? undefined : res.chips,
+        };
+        if (pendingQuestionId !== null) replaceItem(pendingQuestionId, reply);
+        else if (action !== "start" || text.trim()) push(reply);
+      }
       setThinking(false);
       if (res.ready) {
   if (keepZodiac && previousBase) {
@@ -697,7 +731,11 @@ const setYears = (a?: number, b?: number) => {
 }
     } catch (e) {
       const x = explain(e, filters);
-      note(x.text, x.chips);
+      if (pendingQuestionId !== null) {
+        replaceItem(pendingQuestionId, { kind: "bot", text: x.text, chips: x.chips });
+      } else {
+        note(x.text, x.chips);
+      }
     } finally {
       setThinking(false);
     }
@@ -724,6 +762,15 @@ const setYears = (a?: number, b?: number) => {
   };
 
   const onChip = (c: Chip) => {
+    if (c.id.startsWith("relax:")) {
+      const lr = lastRun.current;
+      if (!lr) return;
+      const nextSoft = { ...lr.soft };
+      if (c.id === "relax:era") { delete nextSoft.min_year; delete nextSoft.max_year; }
+      if (c.id === "relax:genre") { delete nextSoft.genres; delete nextSoft.genres_all; }
+      void run(lr.base, nextSoft, lr.said, lr.locked);
+      return;
+    }
     if (c.id === "ui:clear") return void retryClear();
     if (c.id === "ui:new") return void startMode("new");
     sendText(c.label, c);
@@ -909,6 +956,21 @@ const handleDeleteChat = async (chatId: string) => {
     setStage("interview");
     setTurns(0);
     if (k === "undecided") userSay("🤷 I don't know what to watch");
+    const immediateChips: Chip[] = k === "undecided"
+      ? [
+          { id: "loved", label: langRef.current === "Turkish" ? "Çok sevdiğim bir film var" : "I have a favorite film" },
+          { id: "_skip", label: langRef.current === "Turkish" ? "Aklıma gelmiyor" : "I can't think of one" },
+        ]
+      : moodQuestion(langRef.current).chips ?? [];
+    push(k === "undecided"
+      ? {
+          kind: "bot",
+          text: langRef.current === "Turkish"
+            ? "Çok sevdiğin bir filmin adını yaz, oradan başlayalım."
+            : "Name a film you love and we'll start from there.",
+          chips: immediateChips,
+        }
+      : moodQuestion(langRef.current));
     void chatCall("start");
   }
 

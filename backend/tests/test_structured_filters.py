@@ -1,4 +1,6 @@
+import json
 import unittest
+from unittest.mock import patch
 
 import filter_parser
 import recommender as rec
@@ -196,6 +198,38 @@ class StructuredFilterParserTests(unittest.TestCase):
         }
 
         self.assertEqual(["yilbasi"], filter_parser.normalize(raw)["themes"])
+
+    def test_identical_structured_parse_uses_cached_result(self):
+        filter_parser._extract_cached.cache_clear()
+        self.addCleanup(filter_parser._extract_cached.cache_clear)
+        response = {"message": {"content": json.dumps(expected(language="English"))}}
+        with patch.object(
+            rec._ollama_client, "chat", return_value=response
+        ) as model:
+            first = filter_parser.extract(
+                "unique cache-check query", "cache-test-model",
+                {"slot": "cache-check", "filters": {}},
+            )
+            second = filter_parser.extract(
+                "unique cache-check query", "cache-test-model",
+                {"slot": "cache-check", "filters": {}},
+            )
+
+        model.assert_called_once()
+        self.assertEqual(first, second)
+
+    def test_standalone_person_cannot_become_an_exclusion_without_negation(self):
+        filter_parser._extract_cached.cache_clear()
+        self.addCleanup(filter_parser._extract_cached.cache_clear)
+        raw = expected(exclude_actors=["Zendaya"])
+        response = {"message": {"content": json.dumps(raw)}}
+        with patch.object(rec._ollama_client, "chat", return_value=response):
+            parsed = filter_parser.extract(
+                "zendaya nın", "standalone-test-model", {"slot": "mood"}
+            )
+
+        self.assertEqual(["Zendaya"], parsed["actors"])
+        self.assertEqual([], parsed["exclude_actors"])
 
     @unittest.skipUnless(rec.pick_model(), "No local Ollama chat model available")
     def test_historical_user_prompts_match_the_fixed_json_schema(self):

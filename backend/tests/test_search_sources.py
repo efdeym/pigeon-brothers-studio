@@ -117,7 +117,7 @@ class SearchSourceTests(unittest.TestCase):
             rec, "web_ranked"
         ) as web:
             found, dropped, used_web, note = rec.gather(
-                [0.0], {}, set(), set(), need=2, use_web=True, k=8
+                [0.0], {"country": "US"}, set(), set(), need=2, use_web=True, k=8
             )
         self.assertEqual(["movie-1", "movie-2"], [item["id"] for item in found])
         self.assertEqual([], dropped)
@@ -544,7 +544,7 @@ class SearchSourceTests(unittest.TestCase):
         self.assertEqual(120, found[0]["vote_count"])
         self.assertEqual(14.0, found[0]["popularity"])
 
-    def test_holiday_theme_searches_web_even_if_local_count_is_sufficient(self):
+    def test_holiday_theme_skips_web_when_local_results_are_sufficient(self):
         local = [candidate("local-1"), candidate("local-2")]
         with patch.object(rec, "search", return_value=local), patch.object(
             rec, "web_ranked", return_value=([], "ok")
@@ -553,7 +553,7 @@ class SearchSourceTests(unittest.TestCase):
                 [0.0], {"required_themes": ["yilbasi"]}, set(), set(),
                 need=2, use_web=True,
             )
-        web.assert_called_once()
+        web.assert_not_called()
 
     def test_superhero_theme_uses_tmdb_keyword_search(self):
         movie = {
@@ -880,7 +880,7 @@ class SearchSourceTests(unittest.TestCase):
             rec, "web_ranked", return_value=([], "error: 401")
         ):
             found, dropped, used_web, note = rec.gather(
-                [0.0], {"country": "US"}, set(), set(), need=1, use_web=True
+                [0.0], {"country": "US"}, set(), set(), need=2, use_web=True
             )
         self.assertEqual(["movie-1"], [item["id"] for item in found])
         self.assertEqual([], dropped)

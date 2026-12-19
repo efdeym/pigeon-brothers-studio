@@ -1,5 +1,3 @@
-
-import json
 import unittest
 from unittest.mock import patch
 
@@ -7,103 +5,60 @@ import recommender as rec
 
 
 class TestChoose(unittest.TestCase):
-
-    def candidate(self, movie_id):
+    @staticmethod
+    def candidate(movie_id, score=1.0):
         return {
             "id": movie_id,
             "title": f"Film {movie_id}",
+            "year": 2020,
+            "genres": "Comedy",
             "overview": "A simple film story.",
+            "score": score,
         }
 
-    def choose_movies(self, candidates, ai_picks, count=3):
-        response = {
-            "message": {
-                "content": json.dumps({
-                    "intro": "Film recommendations.",
-                    "picks": ai_picks
-                })
-            }
-        }
-
-        with patch.object(rec._ollama_client, "chat",
-                          return_value=response) as mock_chat, \
-             patch.object(rec, "_line", return_value="Film"), \
-             patch.object(rec, "mixed", return_value=False), \
-             patch.object(rec, "template_why",
-                          return_value="Suitable film."):
-
+    def test_selects_ranked_candidates_without_an_llm_call(self):
+        candidates = [
+            self.candidate("movie-1", 0.9),
+            self.candidate("movie-2", 0.8),
+            self.candidate("movie-3", 0.7),
+            self.candidate("movie-4", 0.6),
+        ]
+        with patch.object(rec._ollama_client, "chat") as model, patch.object(
+            rec, "template_why", return_value="Suitable film."
+        ):
             intro, picks = rec.choose(
-                "Comedy", "Comedy", candidates,
-                "test-model", "English", count
+                "Comedy", "Comedy", candidates, "test-model", "English", 3
             )
 
-            if candidates and count > 0:
-                mock_chat.assert_called_once()
-
-            return intro, picks, mock_chat
-
-    def test_one_candidate_requested_three(self):
-        _, picks, _ = self.choose_movies(
-            [self.candidate("1")], []
-        )
-        self.assertEqual(len(picks), 1)
-
-    def test_two_candidates_requested_three(self):
-        intro, picks, _ = self.choose_movies(
-            [self.candidate("1"), self.candidate("2")], []
-        )
-        self.assertEqual(len(picks), 2)
-        self.assertIn("Film 1", intro)
-        self.assertIn("Film 2", intro)
+        model.assert_not_called()
         self.assertEqual(
-            [f"Film {number}" for number in ("1", "2")],
-            [pick["title"] for pick in picks],
+            ["movie-1", "movie-2", "movie-3"],
+            [pick["id"] for pick in picks],
         )
+        self.assertEqual(3, len(picks))
+        self.assertTrue(all(pick["why"] == "Suitable film." for pick in picks))
+        self.assertIn("Film movie-1", intro)
+        self.assertNotIn("Film movie-4", intro)
 
-    def test_intro_lists_only_the_selected_cards(self):
-        intro, picks, _ = self.choose_movies(
-            [self.candidate("1"), self.candidate("2")],
-            [{"id": "2"}],
-            count=1,
+    def test_returns_available_unique_candidates_when_pool_is_short(self):
+        candidates = [
+            self.candidate("movie-1"),
+            self.candidate("movie-1"),
+            self.candidate("movie-2"),
+        ]
+        with patch.object(rec, "template_why", return_value="Suitable film."):
+            _, picks = rec.choose(
+                "Comedy", "Comedy", candidates, "test-model", "English", 3
+            )
+
+        self.assertEqual(["movie-1", "movie-2"], [pick["id"] for pick in picks])
+
+    def test_no_candidates_returns_no_picks(self):
+        intro, picks = rec.choose(
+            "Comedy", "Comedy", [], "test-model", "English", 3
         )
-        self.assertEqual(["Film 2"], [pick["title"] for pick in picks])
-        self.assertIn("Film 2", intro)
-        self.assertNotIn("Film 1", intro)
-
-    def test_no_candidates(self):
-        _, picks, mock_chat = self.choose_movies([], [])
-        self.assertEqual(picks, [])
-        mock_chat.assert_not_called()
-
-    def test_invalid_movie_id(self):
-        _, picks, _ = self.choose_movies(
-            [self.candidate("1")],
-            [{"id": "fake-id", "why": "AI generated"}]
-        )
-        self.assertEqual([p["id"] for p in picks], ["1"])
-
-    def test_duplicate_movie_id(self):
-        _, picks, _ = self.choose_movies(
-            [self.candidate("1"), self.candidate("2")],
-            [{"id": "1"}, {"id": "1"}]
-        )
-        self.assertEqual(len(picks), 2)
-        self.assertEqual(len({p["id"] for p in picks}), 2)
-
-    def test_requested_count_limit(self):
-        _, picks, _ = self.choose_movies(
-            [self.candidate(str(i)) for i in range(5)],
-            [],
-            count=3
-        )
-        self.assertEqual(len(picks), 3)
-
-    def test_duplicate_candidates(self):
-        _, picks, _ = self.choose_movies(
-            [self.candidate("1"), self.candidate("1")],
-            []
-        )
-        self.assertEqual(len(picks), 1)
+        self.assertEqual([], picks)
+        self.assertTrue(intro)
 
 
 if __name__ == "__main__":

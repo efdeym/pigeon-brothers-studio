@@ -55,6 +55,9 @@ const post = (body: unknown): RequestInit => ({
 const q = (s: string) => encodeURIComponent(s);
 
 export const recommend = (b: RecommendBody) => call<RecommendResponse>("/api/recommend", post(b));
+export const localizePicks = (picks: Title[], model?: string) =>
+  call<{ picks: Title[] }>("/api/localize", post({ picks, lang: "Turkish", model }))
+    .then((result) => result.picks);
 export const sendChat = (b: ChatBody) => call<ChatResponse>("/api/chat", post(b));
 export const sendFeedback = (b: { title_id: string; title: string; action: string; card?: Title }) =>
   call<{ ok: boolean }>("/api/feedback", post(b));

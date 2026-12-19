@@ -1,5 +1,6 @@
 
 import unittest
+from unittest.mock import patch
 
 import chat
 import recommender as rec
@@ -74,6 +75,48 @@ class TestCountryPreferences(unittest.TestCase):
 
         self.assertEqual(state["filters"]["country"], "US")
         self.assertIn("Comedy", state["filters"]["genres"])
+
+
+class TestInitialQuestion(unittest.TestCase):
+    def test_empty_start_returns_mood_question(self):
+        with patch.object(rec, "facets", return_value={"genres": ["Comedy"]}):
+            result = chat.run("start", "", "", {}, "English", {}, "normal")
+
+        self.assertEqual("mood", result["state"]["slot"])
+        self.assertEqual("What mood are you in tonight?", result["reply"])
+
+    def test_rule_complete_mood_message_skips_structured_llm_parse(self):
+        with patch.object(rec, "pick_model") as pick_model, patch.object(
+            chat.filter_parser, "extract"
+        ) as extract:
+            result = chat.parse_user_message(
+                "I am in a funny mood and want comedy",
+                ["Comedy"],
+                chat.new_state("normal"),
+                strict=True,
+            )
+
+        pick_model.assert_not_called()
+        extract.assert_not_called()
+        self.assertEqual(["Comedy"], result["filters"]["genres"])
+        self.assertTrue(result["moods"])
+
+    def test_initial_message_with_mood_skips_mood_question(self):
+        text = "I am in a funny mood and want comedy"
+        parsed = chat.parse_text(text, ["Comedy"])
+        parsed["language"] = "English"
+        parsed["structured"] = {}
+        with patch.object(rec, "facets", return_value={"genres": ["Comedy"]}), patch.object(
+            chat, "parse_user_message", return_value=parsed
+        ):
+            result = chat.run(
+                "start", text, "", {}, "English", {}, "normal",
+                strict_structured=True,
+            )
+
+        self.assertEqual("age", result["state"]["slot"])
+        self.assertTrue(result["reply"].endswith("What age rating is OK?"))
+        self.assertIn("laugh", result["state"]["moods"][0])
 
 
 # ==========================================

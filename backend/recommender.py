@@ -3,6 +3,7 @@
 from __future__ import annotations
 from functools import lru_cache
 
+from contextvars import ContextVar, Token, copy_context
 import json
 import math
 import re
@@ -15,6 +16,8 @@ from pathlib import Path
 from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher, get_close_matches
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Lock, RLock
 
 import chromadb
 import numpy as np
@@ -32,6 +35,28 @@ except ImportError:
     DATA_DIR = Path(__file__).resolve().parent / "data"
 
 TRANSLATION_CACHE_PATH = IMDB_CACHE_PATH.with_name("translations.json")
+_translation_lock = RLock()
+_perf_timings: ContextVar[dict[str, float] | None] = ContextVar(
+    "recommendation_perf_timings", default=None
+)
+_perf_lock = Lock()
+
+
+def start_performance() -> tuple[dict[str, float], Token[dict[str, float] | None]]:
+    timings: dict[str, float] = {}
+    return timings, _perf_timings.set(timings)
+
+
+def stop_performance(token: Token[dict[str, float] | None]) -> None:
+    _perf_timings.reset(token)
+
+
+def record_performance(stage: str, elapsed: float) -> None:
+    timings = _perf_timings.get()
+    if timings is not None:
+        with _perf_lock:
+            timings[stage] = timings.get(stage, 0.0) + elapsed
+    print(f"[PERF] {stage}: {elapsed:.2f}s", flush=True)
 
 try:
     from ddgs import DDGS
@@ -46,7 +71,9 @@ TV_CERTS = {"TV-Y": "G", "TV-Y7": "G", "TV-G": "G", "TV-PG": "PG", "TV-14": "PG-
 RISKY = {"horror", "crime", "thriller", "war"}
 
 
-SOFT = ["genres", "min_year", "max_year"]
+# Filters are never removed automatically. The client can ask the viewer which
+# optional preference to relax after an empty result.
+SOFT = []
 ARTHOUSE_MIN_RATING = 7.0
 ARTHOUSE_MIN_VOTES = 50
 ARTHOUSE_MAX_VOTES = 5000
@@ -250,6 +277,7 @@ atexit.register(_ollama_client.close)
 _index: Index | None = None
 _facets: dict | None = None
 _people: list | None = None
+_people_by_first_word: dict[str, list[tuple[str, str, int]]] | None = None
 _imdb: dict | None = None
 _has_certs = False
 _online = (0.0, False)
@@ -415,20 +443,22 @@ def to_english(text: str, model: str, force: bool = False) -> str:
 
 def _translation_cache() -> dict:
     global _translations
-    if _translations is None:
-        _translations = _read_json(TRANSLATION_CACHE_PATH)
-    return _translations
+    with _translation_lock:
+        if _translations is None:
+            _translations = _read_json(TRANSLATION_CACHE_PATH)
+        return _translations
 
 
 def _store_translation(key: str, value) -> None:
-    cache = _translation_cache()
-    cache[key] = value
-    try:
-        TRANSLATION_CACHE_PATH.write_text(
-            json.dumps(cache, ensure_ascii=False), encoding="utf-8"
-        )
-    except OSError as err:
-        print(f"[LOCALIZATION] translation cache write failed: {err}", flush=True)
+    with _translation_lock:
+        cache = _translation_cache()
+        cache[key] = value
+        try:
+            TRANSLATION_CACHE_PATH.write_text(
+                json.dumps(cache, ensure_ascii=False), encoding="utf-8"
+            )
+        except OSError as err:
+            print(f"[LOCALIZATION] translation cache write failed: {err}", flush=True)
 
 
 def _translate_to_turkish(
@@ -486,8 +516,7 @@ def localize_picks(picks: list[dict], lang: str, model: str) -> list[dict]:
     if lang != "Turkish":
         return picks
 
-    localized = []
-    for pick in picks:
+    def localize_one(pick: dict) -> dict:
         item = dict(pick)
         film_id = str(item.get("tmdb_id") or item.get("id") or "")
         cache_key = f"{film_id}:tr-TR:overview"
@@ -531,14 +560,19 @@ def localize_picks(picks: list[dict], lang: str, model: str) -> list[dict]:
 
         item["overview"] = overview
         item["synopsis"] = first_sentences(overview)
-        localized.append(item)
-    return localized
+        return item
+
+    if len(picks) < 2:
+        return [localize_one(pick) for pick in picks]
+    with ThreadPoolExecutor(max_workers=min(3, len(picks))) as executor:
+        return list(executor.map(localize_one, picks))
 
 
 # ---------- index ----------
 def index() -> Index:
     global _index, _has_certs
     if _index is None:
+        started = time.perf_counter()
         res = _client.get_collection(COLLECTION).get(include=["embeddings", "metadatas", "documents"])
         mat = np.asarray(res["embeddings"], dtype=np.float32)
         mat /= np.linalg.norm(mat, axis=1, keepdims=True) + 1e-9
@@ -561,6 +595,7 @@ def index() -> Index:
         _has_certs = any(m["cert"] for m in metas)
         ids = list(res["ids"])
         _index = Index(ids, metas, list(res["documents"]), mat, {t: i for i, t in enumerate(ids)})
+        record_performance("index_load", time.perf_counter() - started)
     return _index
 
 
@@ -619,15 +654,20 @@ def country_name(code: str, tr: bool = False) -> str:
 
 
 # ---------- TMDB (optional, internet) ----------
+@lru_cache(maxsize=512)
 def tmdb_get(path: str, **params):
+    started = time.perf_counter()
     headers, p = {}, {"language": "en-US", **params}
     if TMDB_API_KEY.startswith("eyJ"):
         headers["Authorization"] = f"Bearer {TMDB_API_KEY}"
     else:
         p["api_key"] = TMDB_API_KEY
-    r = requests.get(f"https://api.themoviedb.org/3{path}", params=p, headers=headers, timeout=10)
-    r.raise_for_status()
-    return r.json()
+    try:
+        r = requests.get(f"https://api.themoviedb.org/3{path}", params=p, headers=headers, timeout=10)
+        r.raise_for_status()
+        return r.json()
+    finally:
+        record_performance("tmdb_request", time.perf_counter() - started)
 
 
 def web_status() -> str:
@@ -1132,7 +1172,7 @@ def _selected_countries(f: dict) -> list[str]:
     return list(dict.fromkeys(countries))
 
 
-def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
+def _web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
     """Extra candidates from TMDB discover, strictly bounded to films present in the local catalog."""
     st = web_status()
     if st != "ok":
@@ -1230,8 +1270,28 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
             flush=True,
         )
         out = []
-        for page in (1, 2):
-            data = tmdb_get("/discover/movie", page=page, **p)
+        first_data = tmdb_get("/discover/movie", page=1, **p)
+        pages = [first_data]
+        total_pages = min(int(first_data.get("total_pages", 1)), 5)
+        if total_pages > 1:
+            with ThreadPoolExecutor(max_workers=min(4, total_pages - 1)) as executor:
+                futures = {}
+                for page in range(2, total_pages + 1):
+                    context = copy_context()
+                    futures[
+                        executor.submit(
+                            context.run, tmdb_get, "/discover/movie", page=page, **p
+                        )
+                    ] = page
+                pages_by_number = {}
+                for future in as_completed(futures):
+                    page_number = futures[future]
+                    try:
+                        pages_by_number[page_number] = future.result()
+                    except Exception:
+                        pages_by_number[page_number] = {"results": [], "total_pages": 1}
+                pages.extend(pages_by_number[page] for page in sorted(pages_by_number))
+        for data in pages:
             for m in data.get("results", []):
                 cid = f"movie-{m['id']}"
                 date = m.get("release_date") or ""
@@ -1390,7 +1450,7 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
                         if theme in required_themes
                     ],
                 })
-            if page >= data.get("total_pages", 1):
+            if len(out) >= 3:
                 break
         return out, "ok"
     except Exception as err:  # noqa: BLE001
@@ -1398,13 +1458,23 @@ def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
         return [], f"error: {err}"
 
 
+def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
+    started = time.perf_counter()
+    result = _web_pool(f, exclude)
+    record_performance("tmdb_discovery", time.perf_counter() - started)
+    return result
+
+
 def web_ranked(vec: np.ndarray, f: dict, exclude: set[str]) -> tuple[list[dict], str]:
+    started = time.perf_counter()
     pool, note = web_pool(f, exclude)
     if not pool:
+        record_performance("web_search", time.perf_counter() - started)
         return [], note
     docs = embed_docs([f"{p['title']} ({p['year']}). {p['genres'].replace('|', ', ')}. {p['_emb']}" for p in pool])
     for p, s in zip(pool, docs @ vec):
         p["score"] = float(s)
+    record_performance("web_search", time.perf_counter() - started)
     return pool, note
 
 
@@ -1433,13 +1503,15 @@ def ensure_poster(title_id: str):
 
 # ---------- autocomplete ----------
 def _people_list() -> list:
-    global _people
+    global _people, _people_by_first_word
     if _people is None:
         c = Counter()
         for m in index().metas:
             for p in split(m.get("director")) + split(m.get("cast")):
                 c[p] += 1
         _people = [(n, norm_text(n), k) for n, k in c.items()]
+        _people_by_first_word = None
+        _people_in_normalized_text.cache_clear()
     return _people
 
 
@@ -1448,28 +1520,49 @@ _TR_PERSON_SUFFIX = r"(?:['’][a-z]{1,4}|(?:nin|nun|in|un|yi|yu|ya|ye|da|de|ta|
 
 def people_in_text(text: str) -> list[str]:
     normalized = norm_text(text)
+    return list(_people_in_normalized_text(normalized))
+
+
+@lru_cache(maxsize=1024)
+def _people_in_normalized_text(normalized: str) -> tuple[str, ...]:
+    global _people_by_first_word
+    people = _people_list()
+    if _people_by_first_word is None:
+        first_word_index: dict[str, list[tuple[str, str, int]]] = {}
+        for person in people:
+            name, normalized_name, _ = person
+            first_word = normalized_name.split(" ", 1)[0]
+            if first_word:
+                first_word_index.setdefault(first_word, []).append(person)
+        _people_by_first_word = first_word_index
+
+    text_words = set(re.findall(r"[a-z0-9]+", normalized))
+    candidates = {
+        person
+        for word in text_words
+        for person in _people_by_first_word.get(word, [])
+    }
     matches = set()
-    for name, normalized_name, _ in _people_list():
+    for name, normalized_name, _ in candidates:
         if not normalized_name:
             continue
         sfx = _TR_PERSON_SUFFIX if (" " in normalized_name or len(normalized_name) >= 5) else ""
         if re.search(rf"(?<![a-z0-9]){re.escape(normalized_name)}{sfx}(?![a-z0-9])", normalized):
             matches.add(name)
-    return sorted(
-        (
-            name for name in matches
-            if not any(
-                name != other
-                and len(norm_text(other)) > len(norm_text(name))
-                and re.search(
-                    rf"(?<![a-z0-9]){re.escape(norm_text(name))}(?![a-z0-9])",
-                    norm_text(other),
-                )
-                for other in matches
-            )
-        ),
-        key=lambda name: (-len(norm_text(name)), norm_text(name)),
-    )
+    normalized_matches = {name: norm_text(name) for name in matches}
+    filtered = [
+        name for name in matches
+        if not any(
+            name != other
+            and len(normalized_matches[other]) > len(normalized_matches[name])
+            and f" {normalized_matches[name]} " in f" {normalized_matches[other]} "
+            for other in matches
+        )
+    ]
+    return tuple(sorted(
+        filtered,
+        key=lambda name: (-len(normalized_matches[name]), normalized_matches[name]),
+    ))
 
 
 def local_person_match(query: str) -> str | None:
@@ -1970,16 +2063,20 @@ def search(
     k: int = 8,
     excluded_movies: list[dict] | None = None,
 ) -> list[dict]:
+    search_started = time.perf_counter()
     ix = index()
     pre_collections = {
         name: set(_collection_movie_ids(name))
         for name in filters.get("exclude_collections", [])
     }
+    validation_started = time.perf_counter()
     eligible = [
         i for i, m in enumerate(ix.metas)
         if m["id"] not in exclude and passes(m, filters, _collection_sets=pre_collections)
     ]
+    record_performance("filter_validation", time.perf_counter() - validation_started)
     if not eligible:
+        record_performance("local_index_search", time.perf_counter() - search_started)
         return []
     sims = ix.matrix[eligible] @ vec
     out = []
@@ -1993,14 +2090,12 @@ def search(
         seen.append(out[-1])
         if len(out) == k:
             break
+    record_performance("local_index_search", time.perf_counter() - search_started)
     return out
 
 
 def _wants_web(f: dict, local: list, need: int) -> bool:
-    return bool(
-        _selected_countries(f) or f.get("required_themes") or f.get("exclude_collections")
-        or f.get("arthouse")
-    ) or len(local) < need
+    return len(local) < need
 
 
 def gather(
@@ -2034,7 +2129,8 @@ def gather(
         if f.get("arthouse"):
             local = sorted(local, key=lambda movie: _arthouse_rank_key(movie, auteur_directors))
         cands = local
-        if use_web and _wants_web(f, local, need):
+        should_search_web = use_web and _wants_web(f, local, need)
+        if should_search_web:
             pool, note = web_ranked(vec, f, exclude | {c["id"] for c in local})
             ix = index()
             local_by_id = {
@@ -2068,6 +2164,9 @@ def gather(
                 )[:k]
             else:
                 cands = sorted(unique, key=lambda c: -c["score"])[:k]
+        else:
+            record_performance("tmdb_discovery", 0.0)
+            record_performance("web_search", 0.0)
         if len(cands) >= need:
             break
         key = next((x for x in SOFT if x in f and x not in locked), None)
@@ -2274,57 +2373,19 @@ def intro_for_picks(picks: list[dict], lang: str) -> str:
 
 
 def choose(taste: str, said: str, cands: list[dict], model: str, lang: str, count: int = 3):
-    by_id = {c["id"]: c for c in cands}
-    count = min(count, len(by_id))
-
-    if count <= 0:
-        return "", []
-    prompt = (CHOOSE_PROMPT.replace("<<SAID>>", said or taste).replace("<<TASTE>>", taste)
-              .replace("<<CANDIDATES>>", "\n".join(_line(c) for c in cands))
-              .replace("<<COUNT>>", str(count)).replace("<<LANG>>", lang))
+    started = time.perf_counter()
     picks = []
-    try:
-        out = _ollama_client.chat(
-            model=model, messages=[{"role": "user", "content": prompt}], format="json", keep_alive=KEEP_ALIVE,
-            options={
-                "temperature": 0.2,
-                "num_ctx": 4096,
-                "num_predict": 80 + 60 * count,
-            },
-        )
-
-        data = json.loads(out["message"]["content"])
-
-        if not isinstance(data, dict):
-            raise ValueError("Invalid AI response format")
-
-        raw_picks = data.get("picks", [])
-        if not isinstance(raw_picks, list):
-            raw_picks = []
-
-        for p in raw_picks:
-            if len(picks) >= count:
-                break
-            if not isinstance(p, dict):
-                continue
-            pid = p.get("id")
-            if not isinstance(pid, str) or pid not in by_id:
-                continue
-            if any(same_movie(by_id[pid], chosen) for chosen in picks):
-                continue
-            picks.append({**by_id[pid], "why": ""})
-    except Exception as err:  # noqa: BLE001
-        print(f"[choose] LLM step failed: {err}")
-    for c in cands:  # top up from the ranking
+    for candidate in cands:
         if len(picks) >= count:
             break
-        if not any(same_movie(c, chosen) for chosen in picks):
-            picks.append({**c, "why": ""})
+        if any(same_movie(candidate, chosen) for chosen in picks):
+            continue
+        picks.append({**candidate, "why": ""})
     for p in picks:
-        # Keep explanations deterministic and grounded in candidate metadata.
         p["why"] = template_why(p, lang, taste, said)
-        p["synopsis"] = first_sentences(p.get("overview") or "")  # original text: accurate by construction
+        p["synopsis"] = first_sentences(p.get("overview") or "")
     selected = picks[:count]
+    record_performance("explanation_generation", time.perf_counter() - started)
     return intro_for_picks(selected, lang), selected
 
 

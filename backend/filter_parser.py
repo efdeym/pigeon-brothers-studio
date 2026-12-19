@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from functools import lru_cache
 from typing import Any
 
 import recommender as rec
@@ -318,6 +319,13 @@ def normalize(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def extract(text: str, model: str, context: dict[str, Any] | None = None) -> dict[str, Any]:
+    context_json = json.dumps(context or {}, ensure_ascii=False, sort_keys=True)
+    return _extract_cached(text, model, context_json)
+
+
+@lru_cache(maxsize=256)
+def _extract_cached(text: str, model: str, context_json: str) -> dict[str, Any]:
+    context = json.loads(context_json)
     user_payload = {
         "latest_message": text,
         "current_slot": (context or {}).get("slot", ""),
@@ -360,6 +368,9 @@ def extract(text: str, model: str, context: dict[str, Any] | None = None) -> dic
     parsed["exclude_actors"] = _combine_adjacent_names(
         parsed["exclude_actors"], text
     )
+    if _is_standalone_person_message(text, parsed["exclude_actors"]):
+        parsed["actors"] = _dedupe(parsed["actors"] + parsed["exclude_actors"])
+        parsed["exclude_actors"] = []
     parsed["directors"] = [
         person for person in parsed["directors"]
         if _person_is_mentioned(person, text)

@@ -8,6 +8,7 @@ import logging
 import filter_parser
 import logging
 import re
+import time
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
 import recommender as rec
@@ -1121,6 +1122,30 @@ def _structured_filters(data: dict) -> dict:
     return filters
 
 
+_RULE_ONLY_WORDS = {
+    "a", "am", "and", "are", "be", "bending", "big", "but", "comedy",
+    "comforting", "cry", "clever", "do", "emotional", "epic", "feel",
+    "film", "films", "for", "fun", "funny", "good", "hearted", "i", "in",
+    "laugh", "light", "like", "love", "makes", "me", "mind", "movie",
+    "movies", "mood", "moving", "of", "please", "plot", "romance",
+    "romantic", "romcom", "suspenseful", "tense", "the", "think", "thrilling",
+    "to", "tonight", "twisty", "want", "warm", "watch", "watching",
+    "well", "would", "story", "adventure", "journey", "cozy",
+    "bu", "aksam", "nasil", "bir", "ruh", "halindeyim", "gul", "guldur",
+    "beni", "komedi", "dram", "gerilim", "romantik", "korku", "macera",
+    "rahat", "rahlatsin", "duygusal", "aglat", "heyecanlandir", "kafa",
+    "karistirsin", "olsun", "istiyorum", "film", "filmi", "izlemek",
+}
+
+
+def _is_rule_only_message(text: str, parsed: dict) -> bool:
+    tokens = set(re.findall(r"[a-z0-9]+", norm_text(text)))
+    has_rule_result = bool(
+        parsed["filters"] or parsed["moods"] or parsed["hits"] or parsed["unsupported"]
+    )
+    return bool(tokens and has_rule_result and tokens <= _RULE_ONLY_WORDS)
+
+
 def parse_user_message(
     text: str,
     genre_names: list[str],
@@ -1129,7 +1154,14 @@ def parse_user_message(
     strict: bool = False,
 ) -> dict:
     """Extract one message with the fixed LLM schema, then map it to chat filters."""
+    parse_started = time.perf_counter()
     fallback = parse_text(text, genre_names)
+    rec.record_performance("rule_parse", time.perf_counter() - parse_started)
+    if _is_rule_only_message(text, fallback):
+        fallback["language"] = rec.detect_lang(text) or "unknown"
+        fallback["structured"] = {}
+        rec.record_performance("structured_parse", 0.0)
+        return fallback
     chosen_model = model or rec.pick_model()
     if not chosen_model:
         if strict:
@@ -1139,6 +1171,7 @@ def parse_user_message(
         return fallback
 
     try:
+        structured_started = time.perf_counter()
         structured = filter_parser.extract(
             text,
             chosen_model,
@@ -1156,6 +1189,10 @@ def parse_user_message(
             raise StructuredFilterError("Structured filter model request failed") from err
         fallback["language"] = "unknown"
         return fallback
+    finally:
+        rec.record_performance(
+            "structured_parse", time.perf_counter() - structured_started
+        )
 
     filters = _structured_filters(structured)
     if "persons" in filters:
@@ -1713,7 +1750,7 @@ def absorb(
         _mark_skipped(st, slot)
         return True
 
-    parsed = parse_text(text, genres) if (text and not chip_id) else None
+    parsed = parsed_message or (parse_text(text, genres) if (text and not chip_id) else None)
     if (
         parsed is not None
         and _is_skip(text)
@@ -1743,7 +1780,7 @@ def absorb(
                 st["said"].append(re.sub(r"^[^\w]+", "", text))
     elif text:
         n = norm_text(text)
-        parsed = parsed_message or parse_text(text, genres)
+        parsed = parsed or parse_text(text, genres)
         slot_satisfied = slot in parsed["hits"]
         slot_answered = slot_satisfied
         st["unsupported"] = parsed["unsupported"]
