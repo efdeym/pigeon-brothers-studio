@@ -70,6 +70,7 @@ class Filters(BaseModel):
     required_themes: list[str] = []
     genres_all: bool = False       # True: seçilen türlerin HEPSİ gerekli
     arthouse: bool = False
+    arthouse_relaxed: list[str] = []
     country: str | None = None
     countries: list[str] = []
     exclude_countries: list[str] = []
@@ -98,7 +99,7 @@ def active(f: Filters) -> dict:
 
 def _candidate_source_allowed(pick: dict, filters: dict, has_local_index: bool) -> bool:
     if pick.get("source") == "web":
-        return bool(filters.get("movie_query"))
+        return bool(filters.get("movie_query") or filters.get("arthouse"))
     return not has_local_index or rec.is_in_local_catalog(pick)
 
 
@@ -684,6 +685,11 @@ def recommend(body: RecommendIn):
         )
         raise HTTPException(503, detail) from None
     if not cands:
+        arthouse_relaxable = (
+            rec.arthouse_relaxation_options(filters)
+            if filters.get("arthouse") and use_web and web_note == "ok"
+            else None
+        )
         if (
             filters.get("persons")
             and len(filters["persons"]) > 1
@@ -695,6 +701,10 @@ def recommend(body: RecommendIn):
                 "web": web_note,
                 "relaxed": bool(dropped),
                 "dropped": dropped,
+                **(
+                    {"arthouse_relaxable": arthouse_relaxable}
+                    if arthouse_relaxable is not None else {}
+                ),
             })
         if filters.get("required_themes"):
             raise HTTPException(404, {
@@ -706,12 +716,20 @@ def recommend(body: RecommendIn):
                     for key in ("required_themes", "max_runtime", "min_rating", "arthouse")
                     if filters.get(key)
                 ],
+                **(
+                    {"arthouse_relaxable": arthouse_relaxable}
+                    if arthouse_relaxable is not None else {}
+                ),
             })
         raise HTTPException(404, {
             "code": "NO_MATCH",
             "web": web_note,
             "relaxed": bool(dropped),
             "dropped": dropped,
+            **(
+                {"arthouse_relaxable": arthouse_relaxable}
+                if arthouse_relaxable is not None else {}
+            ),
         })
 
     explanation_started = time.perf_counter()
@@ -794,6 +812,11 @@ def recommend(body: RecommendIn):
         flush=True,
     )
     if not strict_picks and not closest_picks:
+        arthouse_relaxable = (
+            rec.arthouse_relaxation_options(effective_filters)
+            if effective_filters.get("arthouse") and use_web and web_note == "ok"
+            else None
+        )
         if (
             effective_filters.get("persons")
             and len(effective_filters["persons"]) > 1
@@ -805,12 +828,20 @@ def recommend(body: RecommendIn):
                 "web": web_note,
                 "relaxed": bool(dropped),
                 "dropped": dropped,
+                **(
+                    {"arthouse_relaxable": arthouse_relaxable}
+                    if arthouse_relaxable is not None else {}
+                ),
             })
         raise HTTPException(404, {
             "code": "NO_MATCH",
             "web": web_note,
             "relaxed": bool(dropped),
             "dropped": dropped,
+            **(
+                {"arthouse_relaxable": arthouse_relaxable}
+                if arthouse_relaxable is not None else {}
+            ),
         })
     print(
         "[PERF] Turkish overview translation deferred until after cards render",

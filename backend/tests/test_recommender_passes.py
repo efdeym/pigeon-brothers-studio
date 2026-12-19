@@ -113,6 +113,38 @@ class PassesFilterTests(unittest.TestCase):
         self.assertIn("/search/collection", paths)
         self.assertIn("/search/movie", paths)
 
+    def test_movie_request_requires_a_tmdb_match(self):
+        with patch.object(
+            rec, "titles_search", return_value=[{"id": "movie-123"}]
+        ), patch.object(rec, "web_status", return_value="off"):
+            self.assertEqual((), rec.resolve_movie_request("unmatched title"))
+
+    def test_movie_request_ignores_dissimilar_tmdb_title_results(self):
+        def tmdb_response(path, **params):
+            if path == "/search/movie":
+                return {"results": [{"id": 123, "title": "Spider-Man"}]}
+            if path == "/search/collection":
+                return {"results": []}
+            self.fail(f"Unexpected TMDB path: {path}")
+
+        with patch.object(rec, "web_status", return_value="ok"), patch.object(
+            rec, "tmdb_get", side_effect=tmdb_response
+        ):
+            self.assertEqual((), rec.resolve_movie_request("letterbox art films"))
+
+    def test_movie_request_accepts_a_close_tmdb_title_match(self):
+        def tmdb_response(path, **params):
+            if path == "/search/movie":
+                return {"results": [{"id": 123, "title": "Interstellar"}]}
+            if path == "/search/collection":
+                return {"results": []}
+            self.fail(f"Unexpected TMDB path: {path}")
+
+        with patch.object(rec, "web_status", return_value="ok"), patch.object(
+            rec, "tmdb_get", side_effect=tmdb_response
+        ):
+            self.assertEqual((123,), rec.resolve_movie_request("Interstllar"))
+
     def test_mood_genre_and_selected_genre_are_both_required(self):
         filters = {"mood_genres": ["Comedy"], "genres": ["Thriller"]}
         self.check_passes(False, movie(genres="Thriller"), filters)
@@ -132,7 +164,38 @@ class PassesFilterTests(unittest.TestCase):
         self.check_passes(False, movie(**{**base, "vote_count": 49}), filters)
         self.check_passes(False, movie(**{**base, "vote_count": 5001}), filters)
         self.check_passes(False, movie(**{**base, "popularity": 50.1}), filters)
+        self.check_passes(False, movie(**{**base, "genres": "Family|Drama"}), filters)
+        self.check_passes(False, movie(**{**base, "genres": "Animation|Drama"}), filters)
+        self.check_passes(False, movie(**{**base, "genres": "Comedy"}), filters)
+        self.check_passes(False, movie(**{**base, "popularity": None}), filters)
 
+    def test_arthouse_relaxations_only_loosen_the_selected_subcondition(self):
+        base = {
+            "rating": 7.6,
+            "vote_count": 120,
+            "popularity": 12,
+            "genres": "Drama",
+        }
+        cases = (
+            ("rating", {"rating": 6.9}),
+            ("votes", {"vote_count": 20}),
+            ("votes", {"vote_count": 5001}),
+            ("popularity", {"popularity": 50.1}),
+            ("family", {"genres": "Family|Drama"}),
+        )
+        for relaxed, changes in cases:
+            with self.subTest(relaxed=relaxed, changes=changes):
+                self.check_passes(
+                    True,
+                    movie(**{**base, **changes}),
+                    {"arthouse": True, "arthouse_relaxed": [relaxed]},
+                )
+        self.check_passes(
+            True,
+            movie(**{**base, "genres": "Animation|Drama"}),
+            {"arthouse": True, "arthouse_relaxed": ["family"]},
+        )
+        self.assertNotIn("arthouse", rec.active_relaxable_filters({"arthouse": True}))
     def test_arthouse_ranking_boosts_festival_and_auteur_signals(self):
         festival = movie(
             id="festival", rating=7.8, popularity=20, vote_count=100,
@@ -150,6 +213,21 @@ class PassesFilterTests(unittest.TestCase):
             key=lambda film: rec._arthouse_rank_key(film, {"auteur director"}),
         )
         self.assertEqual(["festival", "auteur", "ordinary"], [film["id"] for film in ordered])
+
+    def test_arthouse_ranking_does_not_overvalue_tiny_vote_samples(self):
+        established = movie(
+            id="established", rating=8.2, vote_count=4500, popularity=20,
+        )
+        tiny_sample = movie(
+            id="tiny-sample", rating=9.8, vote_count=60, popularity=5,
+        )
+
+        ordered = sorted(
+            [tiny_sample, established],
+            key=lambda film: rec._arthouse_rank_key(film, set()),
+        )
+
+        self.assertEqual(["established", "tiny-sample"], [film["id"] for film in ordered])
 
     def test_auteur_signal_uses_consistently_high_rated_directors(self):
         filmography = [

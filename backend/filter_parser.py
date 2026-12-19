@@ -71,6 +71,8 @@ _THEMES = {
     "superhero": "superkahraman", "superhero story": "superkahraman",
     "friendship": "arkadaslik", "space": "uzay", "arthouse": "arthouse",
     "art house": "arthouse", "niche cinema": "arthouse",
+    "letterbox": "arthouse", "letterboxd": "arthouse",
+    "cinephile": "arthouse", "sinefil": "arthouse", "sinephile": "arthouse",
     "violence averse": "!gore", "avoid violence": "!gore",
     "not violent": "!gore", "gore": "gore", "violent": "gore",
 }
@@ -120,6 +122,8 @@ Message: "romaantik olmasın, komedi olsun"
 JSON: {"actors":[],"exclude_actors":[],"directors":[],"include_genres":["Comedy"],"exclude_genres":["Romance"],"exclude_titles":[],"countries":[],"years":{"from":null,"to":null},"max_runtime":null,"themes":[],"language":"Turkish"}
 Message: "akşam kız arkadaşımla film izleyeceğiz, beni entelektüel gösterecek niş sanat filmleri öner"
 JSON: {"actors":[],"exclude_actors":[],"directors":[],"include_genres":[],"exclude_genres":[],"exclude_titles":[],"countries":[],"years":{"from":null,"to":null},"max_runtime":null,"themes":["arthouse"],"language":"Turkish"}
+Message: "Letterboxd'da havalı gösterecek sanat filmleri öner, yabancı olsun"
+JSON: {"actors":[],"exclude_actors":[],"directors":[],"include_genres":[],"exclude_genres":[],"exclude_titles":[],"countries":["!TR"],"years":{"from":null,"to":null},"max_runtime":null,"themes":["arthouse"],"language":"Turkish"}
 Message: "a short thriller, not too violent"
 JSON: {"actors":[],"exclude_actors":[],"directors":[],"include_genres":["Thriller"],"exclude_genres":[],"exclude_titles":[],"countries":[],"years":{"from":null,"to":null},"max_runtime":100,"themes":["!gore"],"language":"English"}
 Message: "bana sadece türk film öner Cem Yılmaz ve Yılmaz Erdoğan oynasın"

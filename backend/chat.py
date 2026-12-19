@@ -784,7 +784,8 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
         f["exclude_genres"] = sorted(exc)
 
     if re.search(
-        r"\b(art[\s-]?house|arthouse|sanat\s+filmi|sanat\s+sinemasi|nis|"
+        r"\b(art[\s-]?house|arthouse|letterboxd?|cinephile|sinefil|"
+        r"sanat\s+filmi|sanat\s+sinemasi|nis|"
         r"festival\s+(?:filmi|filmleri|odullu)|odullu\s+festival|entelektuel|auteur)\b",
         n,
     ):
@@ -953,6 +954,9 @@ def parse_text(text: str, genre_names: list[str]) -> dict:
     if re.search(r"(?<!\w)çin(?!\w)", text.casefold()):
         f["country"] = "CN"
     country_text = n
+
+    if re.search(r"\byabanci\b(?:\s+(?:film\w*\s+)?)?(?:olsun|olur|istiyorum|tercih\b)", country_text):
+        f.setdefault("exclude_countries", []).append("TR")
 
     # English: American movies instead of Turkish movies.
     replacement = re.search(r"\binstead of\b", country_text)
@@ -1452,15 +1456,31 @@ def describe(new: dict, old: dict, tr: bool, unsupported=None, rating_source=Non
         parts.append(f"şu seriler olmasın: {names}" if tr else f"exclude the {names} series")
     if ch("movie_query"):
         parts.append(f"film/seri: {new['movie_query']}" if tr else f"title/series: {new['movie_query']}")
+    elif ch("include_movie_ids"):
+        ids = ", ".join(str(movie_id) for movie_id in new["include_movie_ids"])
+        parts.append(f"film kimlikleri: {ids}" if tr else f"movie IDs: {ids}")
     if ch("exclude_people"):
         names = ", ".join(new["exclude_people"])
         parts.append(f"{names} olmasın" if tr else f"without {names}")
     if ch("arthouse"):
+        relaxed = set(new.get("arthouse_relaxed", []))
+        relaxed_text = []
+        if "rating" in relaxed:
+            relaxed_text.append("puan sınırı gevşetildi" if tr else "rating threshold relaxed")
+        if "votes" in relaxed:
+            relaxed_text.append("oy aralığı genişletildi" if tr else "vote range widened")
+        if "popularity" in relaxed:
+            relaxed_text.append("popülerlik sınırı gevşetildi" if tr else "popularity threshold relaxed")
+        if "family" in relaxed:
+            relaxed_text.append("aile/animasyon filmleri dahil" if tr else "family/animation films included")
+        suffix = f" ({', '.join(relaxed_text)})" if relaxed_text else ""
         parts.append(
-            "niş sanat sineması (puanı en az 7, 50–5000 oy, popülerlik en fazla 50; aile/ana akım hariç)"
+            "niş sanat sineması (puanı en az 7, 50–5000 oy, popülerlik en fazla 50; aile/animasyon hariç)"
             if tr else
-            "arthouse (rating ≥7, 50–5000 votes, popularity ≤50; no family or mainstream films)"
+            "arthouse (rating ≥7, 50–5000 votes, popularity ≤50; no family or animation)"
         )
+        if suffix:
+            parts[-1] += suffix
     if ch("required_themes"):
         names = {
             "yilbasi": "yılbaşı / Noel",
@@ -1521,6 +1541,12 @@ def describe(new: dict, old: dict, tr: bool, unsupported=None, rating_source=Non
     if ch("directors"):
         names = ", ".join(new["directors"])
         parts.append(("yönetmenler: " if tr else "directors: ") + names)
+    if ch("watch_providers"):
+        ids = ", ".join(str(provider_id) for provider_id in new["watch_providers"])
+        parts.append(("platform kimlikleri: " if tr else "platform IDs: ") + ids)
+    if ch("companies"):
+        ids = ", ".join(str(company_id) for company_id in new["companies"])
+        parts.append(("stüdyo kimlikleri: " if tr else "studio IDs: ") + ids)
     return (GOT_IT[1 if tr else 0] + ", ".join(parts) + ".") if parts else ""
 
 
@@ -1747,8 +1773,11 @@ def _movie_request(text: str, people: list[str]) -> str:
         "please", "me", "i", "want", "to", "watch", "with", "featuring", "starring",
         "oyunculu", "oynayan", "oynadigi", "olan", "olsun", "bulunsun",
         "arthouse", "sanat", "sinemasi", "nis", "festival", "odullu",
+        "letterbox", "letterboxd", "da", "cinephile", "sinefil",
         "superkahraman", "superhero", "super", "kahraman", "yilbasi", "christmas", "halloween",
-        "entelektuel", "gosterecek", "beni", "komik", "romantik", "gerilimli",
+        "entelektuel", "gosterecek", "gostersin", "beni", "havali",
+        "yabanci", "turk", "turkiye", "olmasin", "misin", "filmlerini",
+        "komik", "romantik", "gerilimli",
         "korkunc", "duygusal", "nostaljik", "rahatlatan", "sacma", "eglenceli",
         "funny", "scary", "thrilling", "emotional", "cozy", "feelgood", "light",
         "aksam", "izleyecegiz", "izleyecegim", "izlemek", "izleyeceksin",
@@ -1756,7 +1785,7 @@ def _movie_request(text: str, people: list[str]) -> str:
     }
     words = re.findall(r"[a-z0-9-]+", query)
     words = [word for word in words if word not in removable]
-    if not words or all(
+    if not words or len(words) > 5 or all(
         word in GENRE_WORDS
         or word in {"romantik", "romantic", "komik", "funny", "korkunc", "gerilimli", "duygusal"}
         for word in words
@@ -1974,13 +2003,22 @@ def absorb(
         ] + parsed["filters"].get("persons", []) + parsed["filters"].get("directors", [])
         movie_query = _movie_request(text, mentioned_people)
         if movie_query and not parsed["filters"].get("movie_query"):
+            lookup_failed = False
             try:
                 movie_ids = rec.resolve_movie_request(movie_query)
             except rec.CollectionLookupError as err:
                 logger.warning("Could not resolve requested movie or series %r: %s", movie_query, err)
                 movie_ids = ()
-            parsed["filters"]["movie_query"] = movie_query
-            parsed["filters"]["include_movie_ids"] = list(movie_ids)
+                lookup_failed = True
+            if movie_ids:
+                parsed["filters"]["movie_query"] = movie_query
+                parsed["filters"]["include_movie_ids"] = list(movie_ids)
+            elif lookup_failed or rec.web_status() != "ok":
+                parsed["unverified_movie_title"] = movie_query
+                parsed["hits"].add("extra")
+            else:
+                parsed["ignored_movie_title"] = movie_query
+                parsed["hits"].add("extra")
         if not person_requests and slot == "person" and not refine and len(text) >= 3 and not _clause_is_negative(n):
             person_requests = [(text, None)]
         if slot == "loved" and not refine:
@@ -2583,7 +2621,6 @@ def run(
     elif first_message and chip_id:
         st["intent_checked"] = True
 
-    before = {k: (list(v) if isinstance(v, list) else v) for k, v in st["filters"].items()}
     slot_before = st["slot"]
     found = absorb(
         st,
@@ -2596,7 +2633,23 @@ def run(
     ) if (text or chip_id) else True
     if st.get("pending_person"):
         return _person_prompt(st, tr, ui)
-    ack = describe(st["filters"], before, tr, st.get("unsupported"), st.get("rating_source")) if (text and not chip_id) else ""
+    ack = describe(st["filters"], {}, tr, st.get("unsupported"), st.get("rating_source")) if (text and not chip_id) else ""
+    ignored_title = parsed_message.get("ignored_movie_title") if parsed_message else None
+    if ignored_title:
+        note = (
+            f"“{ignored_title}” bir film adı olarak bulunamadı, yok saydım."
+            if tr else
+            f"“{ignored_title}” was not found as a movie title, so I ignored it."
+        )
+        ack = f"{ack} {note}".strip()
+    unverified_title = parsed_message.get("unverified_movie_title") if parsed_message else None
+    if unverified_title:
+        note = (
+            f"TMDB’de “{unverified_title}” başlığını doğrulayamadım; filtreye eklemedim."
+            if tr else
+            f"I couldn't verify “{unverified_title}” on TMDB, so I didn't add it as a filter."
+        )
+        ack = f"{ack} {note}".strip()
 
     note = conflict_note(st["filters"], tr)
     if note:

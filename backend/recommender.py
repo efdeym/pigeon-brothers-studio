@@ -76,6 +76,10 @@ ARTHOUSE_MIN_RATING = 7.0
 ARTHOUSE_MIN_VOTES = 50
 ARTHOUSE_MAX_VOTES = 5000
 ARTHOUSE_MAX_POPULARITY = 50.0
+ARTHOUSE_RANKING_CANDIDATES = 60
+ARTHOUSE_COUNTRY_RANKING_CANDIDATES = 20
+DRAMA_GENRE_ID = 18
+ANIMATION_GENRE_ID = 16
 FAMILY_GENRE_ID = 10751
 
 HARD = {
@@ -1052,34 +1056,44 @@ def resolve_movie_request(query: str) -> tuple[int, ...]:
     query = query.strip()
     if not query:
         return ()
-    local_titles = titles_search(query, limit=8)
-    local_ids = {
-        int(item["id"].split("-", 1)[1])
-        for item in local_titles
-        if str(item.get("id", "")).startswith("movie-")
-        and str(item["id"]).split("-", 1)[1].isdigit()
-    }
     if web_status() != "ok":
-        return tuple(sorted(local_ids))
+        return ()
 
-    collection_ids = _collection_movie_ids(query)
+    normalized_query = re.sub(r"[^a-z0-9]", "", norm_text(query))
+    if not normalized_query:
+        return ()
+
+    def is_similar_title(title: str) -> bool:
+        normalized_title = re.sub(r"[^a-z0-9]", "", norm_text(title))
+        if not normalized_title:
+            return False
+        if normalized_query == normalized_title:
+            return True
+        if len(normalized_query) >= 6 and normalized_query in normalized_title:
+            return True
+        return (
+            len(normalized_query) >= 6
+            and SequenceMatcher(None, normalized_query, normalized_title, autojunk=False).ratio() >= 0.82
+        )
+
     try:
         results = tmdb_get("/search/movie", query=query).get("results", [])
     except requests.RequestException as err:
         raise CollectionLookupError(f"Could not search movie title {query!r}: {err}") from err
-    normalized_query = re.sub(r"[^a-z0-9]", "", norm_text(query))
     matching_ids = {
         int(movie["id"])
         for movie in results
         if movie.get("id") is not None
-        and (
-            re.sub(r"[^a-z0-9]", "", norm_text(str(movie.get("title") or ""))) == normalized_query
-            or normalized_query in re.sub(
-                r"[^a-z0-9]", "", norm_text(str(movie.get("title") or ""))
-            )
-        )
+        and is_similar_title(str(movie.get("title") or ""))
     }
-    return tuple(sorted(matching_ids | local_ids | set(collection_ids)))
+    try:
+        collection_ids = _resolve_collection_movie_ids(query)
+    except CollectionLookupError as err:
+        if not matching_ids:
+            raise
+        logger.warning("Could not search TMDB collections for %r: %s", query, err)
+        collection_ids = ()
+    return tuple(sorted(matching_ids | set(collection_ids)))
 
 
 def _collection_title_matches(movie: dict, collection_name: str) -> bool:
@@ -1219,13 +1233,18 @@ def _selected_countries(f: dict) -> list[str]:
     return list(dict.fromkeys(countries))
 
 
-def _web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
-    """Extra candidates from TMDB discover, strictly bounded to films present in the local catalog."""
+def _web_pool(
+    f: dict,
+    exclude: set[str],
+    candidate_limit: int = 3,
+    page_limit: int = 500,
+) -> tuple[list[dict], str]:
+    """Fetch additional candidates from TMDB discover."""
     st = web_status()
     if st != "ok":
         return [], st
     local_tmdb_ids = _local_tmdb_ids()
-    if local_tmdb_ids is None:
+    if local_tmdb_ids is None and not f.get("arthouse"):
         return [], "no_local_index"
     try:
         by_name, by_id = genre_maps()
@@ -1330,15 +1349,17 @@ def _web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
             for movie_id in _collection_movie_ids(name)
         }
         excluded_people = {norm_text(p) for p in f.get("exclude_people", []) if norm_text(p)}
-        p: dict = {"sort_by": "vote_count.desc", "include_adult": "false",
-                   "vote_count.gte": 10 if selected_countries else 30}
+        p: dict = {"sort_by": "vote_count.desc", "include_adult": "false"}
         if f.get("arthouse"):
-            p.update({
-                "sort_by": "popularity.asc",
-                "vote_average.gte": ARTHOUSE_MIN_RATING,
-                "vote_count.gte": ARTHOUSE_MIN_VOTES,
-                "vote_count.lte": ARTHOUSE_MAX_VOTES,
-            })
+            p["sort_by"] = "vote_average.desc"
+            relaxed = set(f.get("arthouse_relaxed", []))
+            if "rating" not in relaxed:
+                p["vote_average.gte"] = ARTHOUSE_MIN_RATING
+            if "votes" not in relaxed:
+                p["vote_count.gte"] = ARTHOUSE_MIN_VOTES
+                p["vote_count.lte"] = ARTHOUSE_MAX_VOTES
+        else:
+            p["vote_count.gte"] = 10 if selected_countries else 30
         if selected_provider_ids:
             p.update({
                 "watch_region": watch_region,
@@ -1360,7 +1381,13 @@ def _web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
         inc = [str(by_name[g.lower()]) for g in f.get("genres", []) if g.lower() in by_name]
         exc = [str(by_name[g.lower()]) for g in f.get("exclude_genres", []) if g.lower() in by_name]
         if f.get("arthouse"):
-            exc.append(str(by_name.get("family", FAMILY_GENRE_ID)))
+            drama_id = by_name.get("drama", DRAMA_GENRE_ID)
+            if str(drama_id) not in inc:
+                inc.append(str(drama_id))
+            relaxed = set(f.get("arthouse_relaxed", []))
+            if "family" not in relaxed:
+                exc.append(str(by_name.get("family", FAMILY_GENRE_ID)))
+                exc.append(str(by_name.get("animation", ANIMATION_GENRE_ID)))
         if inc:
             p["with_genres"] = ("," if f.get("genres_all") else "|").join(inc)
         if exc:
@@ -1423,214 +1450,382 @@ def _web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
             flush=True,
         )
         out = []
-        first_data = tmdb_get("/discover/movie", page=1, **p)
-        pages = [first_data]
-        total_pages = min(int(first_data.get("total_pages", 1)), 5)
-        if total_pages > 1:
-            with ThreadPoolExecutor(max_workers=min(4, total_pages - 1)) as executor:
+        total_pages = 1
+        total_pages_to_scan = 1
+        pages_fetched = 0
+        pages_scanned = 0
+        arthouse_counts = {
+            "pool": 0,
+            "rating": 0,
+            "votes": 0,
+            "popularity": 0,
+            "family_mainstream": 0,
+        }
+        country_excluded = 0
+
+        def fetch_page(page: int) -> dict:
+            return tmdb_get("/discover/movie", page=page, **p)
+
+        def fetch_country_details(movies: list[dict]) -> tuple[dict[int, dict], set[int]]:
+            missing = [
+                int(movie["id"])
+                for movie in movies
+                if f.get("exclude_countries")
+                and not movie.get("origin_country")
+            ]
+            if not missing:
+                return {}, set()
+            details_by_id = {}
+            failed_ids = set()
+            with ThreadPoolExecutor(max_workers=min(8, len(missing))) as executor:
                 futures = {}
-                for page in range(2, total_pages + 1):
+                for movie_id in missing:
                     context = copy_context()
-                    futures[
-                        executor.submit(
-                            context.run, tmdb_get, "/discover/movie", page=page, **p
-                        )
-                    ] = page
-                pages_by_number = {}
+                    futures[executor.submit(
+                        context.run, tmdb_get, f"/movie/{movie_id}"
+                    )] = movie_id
                 for future in as_completed(futures):
-                    page_number = futures[future]
+                    movie_id = futures[future]
                     try:
-                        pages_by_number[page_number] = future.result()
-                    except Exception:
-                        pages_by_number[page_number] = {"results": [], "total_pages": 1}
-                pages.extend(pages_by_number[page] for page in sorted(pages_by_number))
-        for data in pages:
-            for m in data.get("results", []):
-                cid = f"movie-{m['id']}"
-                date = m.get("release_date") or ""
-                if cid in exclude or len(date) < 4:
-                    continue
-                if local_tmdb_ids is not None and int(m["id"]) not in local_tmdb_ids:
-                    continue
-                details = None
-                movie_countries = m.get("origin_country")
-                if not isinstance(movie_countries, list):
-                    movie_countries = []
-                if f.get("exclude_countries") and not movie_countries:
-                    try:
-                        details = tmdb_get(f"/movie/{m['id']}")
-                        movie_countries = [
-                            country.get("iso_3166_1")
-                            for country in details.get("production_countries", [])
-                            if country.get("iso_3166_1")
-                        ]
+                        details_by_id[movie_id] = future.result()
                     except Exception as err:
                         print(
-                            f"[FILTERS] country exclusion verification failed for movie {m['id']}: {err}",
+                            f"[FILTERS] country exclusion verification failed for movie {movie_id}: {err}",
                             flush=True,
                         )
-                        continue
-                if set(movie_countries) & set(f.get("exclude_countries", [])):
-                    continue
-                if (
-                    int(m["id"]) in excluded_collection_ids
-                    or any(_collection_title_matches(m, name) for name in f.get("exclude_collections", []))
-                ):
-                    continue
-                cast_names = []
-                director_names = []
-                if requested_people or requested_directors:
-                    print(
-                        "[FILTERS] TMDB credit verification "
-                        + json.dumps(
-                            {
-                                "movie_id": m["id"],
-                                "actors": requested_people,
-                                "directors": requested_directors,
-                                "persons_all": f.get("persons_all", True),
-                            },
-                            ensure_ascii=False,
-                            sort_keys=True,
-                        ),
-                        flush=True,
-                    )
-                    credits = tmdb_get(f"/movie/{m['id']}/credits")
-                    cast_names = [
-                        person["name"] for person in credits.get("cast", [])
-                        if person.get("name")
-                    ]
-                    cast_keys = {norm_text(name) for name in cast_names}
-                    matched_actors = [
-                        name for name in requested_people if norm_text(name) in cast_keys
-                    ]
-                    if requested_people and f.get("persons_all", True):
-                        if len(matched_actors) != len(requested_people):
+                        failed_ids.add(movie_id)
+            return details_by_id, failed_ids
+
+        page_number = 1
+        while page_number <= total_pages_to_scan and len(out) < candidate_limit:
+            batch_end = (
+                min(page_number + 3, total_pages_to_scan)
+                if pages_fetched else page_number
+            )
+            page_numbers = list(range(page_number, batch_end + 1))
+            if len(page_numbers) == 1:
+                pages_by_number = {page_number: fetch_page(page_number)}
+            else:
+                with ThreadPoolExecutor(max_workers=min(4, len(page_numbers))) as executor:
+                    futures = {}
+                    for page in page_numbers:
+                        context = copy_context()
+                        futures[executor.submit(context.run, fetch_page, page)] = page
+                    pages_by_number = {}
+                    for future in as_completed(futures):
+                        fetched_page = futures[future]
+                        pages_by_number[fetched_page] = future.result()
+
+            pages_fetched += len(pages_by_number)
+            first_response = pages_by_number.get(1)
+            if first_response:
+                total_pages = max(int(first_response.get("total_pages", 1)), 1)
+                total_pages_to_scan = min(total_pages, page_limit)
+            for current_page in page_numbers:
+                data = pages_by_number[current_page]
+                pages_scanned += 1
+                movies = data.get("results", [])
+                if f.get("arthouse"):
+                    arthouse_counts["pool"] += len(movies)
+                    for item in movies:
+                        rating = _finite_number(item.get("vote_average"))
+                        if rating is None or rating < ARTHOUSE_MIN_RATING:
                             continue
-                    elif requested_people and not matched_actors:
-                        continue
-                    director_names = [
-                        person["name"] for person in credits.get("crew", [])
-                        if person.get("name") and person.get("job") == "Director"
-                    ]
-                    director_keys = {norm_text(name) for name in director_names}
-                    if excluded_people & (cast_keys | director_keys):
-                        continue
-                    if any(norm_text(name) not in director_keys for name in requested_directors):
-                        continue
-                    matched_keys = {norm_text(name) for name in matched_actors}
-                    cast_names = [
-                        next(name for name in cast_names if norm_text(name) == norm_text(actor))
-                        for actor in matched_actors
-                    ] + [
-                        name for name in cast_names if norm_text(name) not in matched_keys
-                    ]
-                elif (f.get("person") and f.get("person_role") in ("cast", "director")) or bool(excluded_people):
-                    print(
-                        "[FILTERS] TMDB credit verification "
-                        + json.dumps(
-                            {
-                                "movie_id": m["id"],
-                                "person": f.get("person"),
-                                "person_role": f.get("person_role"),
-                                "exclude_people": sorted(excluded_people),
-                            },
-                            ensure_ascii=False,
-                            sort_keys=True,
-                        ),
-                        flush=True,
-                    )
-                    credits = tmdb_get(f"/movie/{m['id']}/credits")
-                    cast_names = [
-                        person["name"] for person in credits.get("cast", [])
-                        if person.get("name")
-                    ]
-                    director_names = [
-                        person["name"] for person in credits.get("crew", [])
-                        if person.get("name") and person.get("job") == "Director"
-                    ]
-                    all_credit_norm = {norm_text(name) for name in cast_names + director_names}
-                    if excluded_people & all_credit_norm:
-                        continue
-                    if f.get("person") and f.get("person_role") in ("cast", "director"):
-                        credit_names = cast_names if f["person_role"] == "cast" else director_names
-                        if norm_text(f["person"]) not in {norm_text(name) for name in credit_names}:
+                        arthouse_counts["rating"] += 1
+                        vote_count = _finite_number(item.get("vote_count"))
+                        if vote_count is None or not (
+                            ARTHOUSE_MIN_VOTES <= vote_count <= ARTHOUSE_MAX_VOTES
+                        ):
                             continue
-                        if f["person_role"] == "cast":
-                            matched_actor = next(
-                                name for name in cast_names
-                                if norm_text(name) == norm_text(f["person"])
-                            )
-                            cast_names = [matched_actor] + [
-                                name for name in cast_names
-                                if norm_text(name) != norm_text(matched_actor)
-                            ]
-                runtime = 0
+                        arthouse_counts["votes"] += 1
+                        popularity = _finite_number(item.get("popularity"))
+                        if popularity is None or popularity > ARTHOUSE_MAX_POPULARITY:
+                            continue
+                        arthouse_counts["popularity"] += 1
+                        genre_ids = set(item.get("genre_ids", []))
+                        if (
+                            "family" not in set(f.get("arthouse_relaxed", []))
+                            and genre_ids & {FAMILY_GENRE_ID, ANIMATION_GENRE_ID}
+                        ):
+                            continue
+                        arthouse_counts["family_mainstream"] += 1
 
-                if f.get("max_runtime"):
-                    try:
-                        if details is None:
-                            details = tmdb_get(f"/movie/{m['id']}")
-                        runtime = details.get("runtime") or 0
-                    except Exception:
+                country_details, failed_country_ids = fetch_country_details(movies)
+                for m in movies:
+                    cid = f"movie-{m['id']}"
+                    date = m.get("release_date") or ""
+                    if cid in exclude or len(date) < 4:
                         continue
-
-                    if runtime <= 0 or runtime > f["max_runtime"]:
+                    if (
+                        local_tmdb_ids is not None
+                        and not f.get("arthouse")
+                        and int(m["id"]) not in local_tmdb_ids
+                    ):
                         continue
+                    details = country_details.get(int(m["id"]))
+                    movie_countries = m.get("origin_country")
+                    if not isinstance(movie_countries, list):
+                        movie_countries = []
+                    if f.get("exclude_countries") and not movie_countries:
+                        if int(m["id"]) in failed_country_ids:
+                            continue
+                        movie_countries = [
+                            country.get("iso_3166_1")
+                            for country in (details or {}).get("production_countries", [])
+                            if country.get("iso_3166_1")
+                        ]
+                    if set(movie_countries) & set(f.get("exclude_countries", [])):
+                        if f.get("arthouse"):
+                            country_excluded += 1
+                        continue
+                    if (
+                        int(m["id"]) in excluded_collection_ids
+                        or any(_collection_title_matches(m, name) for name in f.get("exclude_collections", []))
+                    ):
+                        continue
+                    cast_names = []
+                    director_names = []
+                    if requested_people or requested_directors:
+                        print(
+                            "[FILTERS] TMDB credit verification "
+                            + json.dumps(
+                                {
+                                    "movie_id": m["id"],
+                                    "actors": requested_people,
+                                    "directors": requested_directors,
+                                    "persons_all": f.get("persons_all", True),
+                                },
+                                ensure_ascii=False,
+                                sort_keys=True,
+                            ),
+                            flush=True,
+                        )
+                        credits = tmdb_get(f"/movie/{m['id']}/credits")
+                        cast_names = [
+                            person["name"] for person in credits.get("cast", [])
+                            if person.get("name")
+                        ]
+                        cast_keys = {norm_text(name) for name in cast_names}
+                        matched_actors = [
+                            name for name in requested_people if norm_text(name) in cast_keys
+                        ]
+                        if requested_people and f.get("persons_all", True):
+                            if len(matched_actors) != len(requested_people):
+                                continue
+                        elif requested_people and not matched_actors:
+                            continue
+                        director_names = [
+                            person["name"] for person in credits.get("crew", [])
+                            if person.get("name") and person.get("job") == "Director"
+                        ]
+                        director_keys = {norm_text(name) for name in director_names}
+                        if excluded_people & (cast_keys | director_keys):
+                            continue
+                        if any(norm_text(name) not in director_keys for name in requested_directors):
+                            continue
+                        matched_keys = {norm_text(name) for name in matched_actors}
+                        cast_names = [
+                            next(name for name in cast_names if norm_text(name) == norm_text(actor))
+                            for actor in matched_actors
+                        ] + [
+                            name for name in cast_names if norm_text(name) not in matched_keys
+                        ]
+                    elif (f.get("person") and f.get("person_role") in ("cast", "director")) or bool(excluded_people):
+                        print(
+                            "[FILTERS] TMDB credit verification "
+                            + json.dumps(
+                                {
+                                    "movie_id": m["id"],
+                                    "person": f.get("person"),
+                                    "person_role": f.get("person_role"),
+                                    "exclude_people": sorted(excluded_people),
+                                },
+                                ensure_ascii=False,
+                                sort_keys=True,
+                            ),
+                            flush=True,
+                        )
+                        credits = tmdb_get(f"/movie/{m['id']}/credits")
+                        cast_names = [
+                            person["name"] for person in credits.get("cast", [])
+                            if person.get("name")
+                        ]
+                        director_names = [
+                            person["name"] for person in credits.get("crew", [])
+                            if person.get("name") and person.get("job") == "Director"
+                        ]
+                        all_credit_norm = {norm_text(name) for name in cast_names + director_names}
+                        if excluded_people & all_credit_norm:
+                            continue
+                        if f.get("person") and f.get("person_role") in ("cast", "director"):
+                            credit_names = cast_names if f["person_role"] == "cast" else director_names
+                            if norm_text(f["person"]) not in {norm_text(name) for name in credit_names}:
+                                continue
+                            if f["person_role"] == "cast":
+                                matched_actor = next(
+                                    name for name in cast_names
+                                    if norm_text(name) == norm_text(f["person"])
+                                )
+                                cast_names = [matched_actor] + [
+                                    name for name in cast_names
+                                    if norm_text(name) != norm_text(matched_actor)
+                                ]
+                    runtime = 0
 
-                ov = (m.get("overview") or "").strip()
-                vote_count = int(m.get("vote_count") or 0)
-                popularity = float(m.get("popularity") or 0)
-                if f.get("arthouse") and (
-                    vote_count < ARTHOUSE_MIN_VOTES
-                    or vote_count > ARTHOUSE_MAX_VOTES
-                    or popularity > ARTHOUSE_MAX_POPULARITY
-                    or float(m.get("vote_average") or 0) < ARTHOUSE_MIN_RATING
-                ):
-                    continue
-                discovery_metadata = verify_discovery_filters(int(m["id"]), m)
-                if discovery_metadata is None:
-                    continue
-                movie_countries = movie_countries or selected_countries
-                out.append({
-                    "id": cid, "tmdb_id": m["id"], "title": m.get("title", ""), "year": int(date[:4]),
-                    "type": "movie", "genres": "|".join(by_id[g] for g in m.get("genre_ids", []) if g in by_id),
-                    "rating": m.get("vote_average", 0), "runtime": runtime,
-                    "vote_count": vote_count, "popularity": popularity,
-                    "director": "|".join(director_names), "cast": "|".join(cast_names),
-                    "countries": "|".join(movie_countries),
-                    "country_names": ", ".join(country_name(code) for code in movie_countries),
-                    "overview": ov if len(ov) > 40 else "No English synopsis available.",
-                    "_emb": ov if len(ov) > 40 else "", "imdb_id": "", "cert": "", "source": "web",
-                    "_matched_themes": [
-                        theme for theme in ("yilbasi", "superkahraman", "halloween")
-                        if theme in required_themes
-                    ],
-                    **discovery_metadata,
-                })
-            if len(out) >= 3:
-                break
+                    if f.get("max_runtime"):
+                        try:
+                            if details is None:
+                                details = tmdb_get(f"/movie/{m['id']}")
+                            runtime = details.get("runtime") or 0
+                        except Exception:
+                            continue
+
+                        if runtime <= 0 or runtime > f["max_runtime"]:
+                            continue
+
+                    ov = (m.get("overview") or "").strip()
+                    vote_count = int(m.get("vote_count") or 0)
+                    popularity = float(m.get("popularity") or 0)
+                    if f.get("arthouse") and not _is_arthouse_eligible({
+                        "genres": "|".join(
+                            by_id[g] for g in m.get("genre_ids", []) if g in by_id
+                        ),
+                        "vote_count": vote_count,
+                        "popularity": popularity,
+                        "rating": m.get("vote_average"),
+                    }, f.get("arthouse_relaxed", [])):
+                        continue
+                    discovery_metadata = verify_discovery_filters(int(m["id"]), m)
+                    if discovery_metadata is None:
+                        continue
+                    movie_countries = movie_countries or selected_countries
+                    out.append({
+                        "id": cid, "tmdb_id": m["id"], "title": m.get("title", ""), "year": int(date[:4]),
+                        "type": "movie", "genres": "|".join(by_id[g] for g in m.get("genre_ids", []) if g in by_id),
+                        "rating": m.get("vote_average", 0), "runtime": runtime,
+                        "vote_count": vote_count, "popularity": popularity,
+                        "director": "|".join(director_names), "cast": "|".join(cast_names),
+                        "countries": "|".join(movie_countries),
+                        "country_names": ", ".join(country_name(code) for code in movie_countries),
+                        "overview": ov if len(ov) > 40 else "No English synopsis available.",
+                        "_emb": ov if len(ov) > 40 else "", "imdb_id": "", "cert": "", "source": "web",
+                        "_matched_themes": [
+                            theme for theme in ("yilbasi", "superkahraman", "halloween")
+                            if theme in required_themes
+                        ],
+                        **discovery_metadata,
+                    })
+                    if len(out) >= candidate_limit:
+                        break
+                if len(out) >= candidate_limit:
+                    break
+            page_number = batch_end + 1
+
+        if f.get("arthouse"):
+            eliminated = {
+                "rating": arthouse_counts["pool"] - arthouse_counts["rating"],
+                "votes": arthouse_counts["rating"] - arthouse_counts["votes"],
+                "popularity": arthouse_counts["votes"] - arthouse_counts["popularity"],
+                "family_mainstream": (
+                    arthouse_counts["popularity"] - arthouse_counts["family_mainstream"]
+                ),
+                "country": country_excluded,
+            }
+            print(
+                "[FILTERS] arthouse discovery counts "
+                + json.dumps(
+                    {
+                        "source": "TMDB /discover/movie",
+                        "pages_fetched": pages_fetched,
+                        "pages_scanned": pages_scanned,
+                        "total_pages": total_pages,
+                        "scan_limit": total_pages_to_scan,
+                        "starting_pool": arthouse_counts["pool"],
+                        "after_rating": arthouse_counts["rating"],
+                        "after_vote_range": arthouse_counts["votes"],
+                        "after_popularity": arthouse_counts["popularity"],
+                        "after_family_mainstream_exclusion": (
+                            arthouse_counts["family_mainstream"]
+                        ),
+                        "candidates_returned": len(out),
+                        "country_excluded": country_excluded,
+                        "eliminated_by": eliminated,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
         return out, "ok"
     except Exception as err:  # noqa: BLE001
         print(f"[web_pool] {err}")
         return [], f"error: {err}"
 
 
-def web_pool(f: dict, exclude: set[str]) -> tuple[list[dict], str]:
+def web_pool(
+    f: dict,
+    exclude: set[str],
+    candidate_limit: int = 3,
+    page_limit: int = 500,
+) -> tuple[list[dict], str]:
     started = time.perf_counter()
-    result = _web_pool(f, exclude)
+    result = _web_pool(f, exclude, candidate_limit, page_limit)
     record_performance("tmdb_discovery", time.perf_counter() - started)
     return result
 
 
+def arthouse_relaxation_options(filters: dict) -> list[str]:
+    """Return only arthouse criteria whose individual removal finds TMDB candidates."""
+    relaxed = set(filters.get("arthouse_relaxed", []))
+    groups = ("rating", "votes", "popularity", "family")
+    candidates = [group for group in groups if group not in relaxed]
+
+    def search_without(group: str) -> tuple[str, bool]:
+        variant = {
+            **filters,
+            "arthouse_relaxed": sorted(relaxed | {group}),
+        }
+        pool, _ = web_pool(variant, set(), candidate_limit=1)
+        return group, bool(pool)
+
+    with ThreadPoolExecutor(max_workers=min(4, len(candidates) or 1)) as executor:
+        futures = {
+            executor.submit(search_without, group): group for group in candidates
+        }
+        results = {
+            futures[future]: has_results
+            for future in as_completed(futures)
+            for _, has_results in [future.result()]
+        }
+    found = [group for group in candidates if results.get(group)]
+    print(
+        "[FILTERS] arthouse relaxation diagnosis "
+        + json.dumps({"available": found}, ensure_ascii=False, sort_keys=True),
+        flush=True,
+    )
+    return found
+
+
 def web_ranked(vec: np.ndarray, f: dict, exclude: set[str]) -> tuple[list[dict], str]:
     started = time.perf_counter()
-    pool, note = web_pool(f, exclude)
+    candidate_limit = 3
+    if f.get("arthouse"):
+        candidate_limit = (
+            ARTHOUSE_COUNTRY_RANKING_CANDIDATES
+            if f.get("exclude_countries")
+            else ARTHOUSE_RANKING_CANDIDATES
+        )
+    pool, note = web_pool(f, exclude, candidate_limit=candidate_limit)
     if not pool:
         record_performance("web_search", time.perf_counter() - started)
         return [], note
-    docs = embed_docs([f"{p['title']} ({p['year']}). {p['genres'].replace('|', ', ')}. {p['_emb']}" for p in pool])
-    for p, s in zip(pool, docs @ vec):
-        p["score"] = float(s)
+    if f.get("arthouse"):
+        for movie in pool:
+            movie["score"] = float(movie.get("rating") or 0) / 10
+    else:
+        docs = embed_docs([f"{p['title']} ({p['year']}). {p['genres'].replace('|', ', ')}. {p['_emb']}" for p in pool])
+        for p, score in zip(pool, docs @ vec):
+            p["score"] = float(score)
     record_performance("web_search", time.perf_counter() - started)
     return pool, note
 
@@ -1977,18 +2172,33 @@ def _year_number(value):
     return int(number)
 
 
-def _is_arthouse_eligible(movie: dict) -> bool:
+def _is_arthouse_eligible(movie: dict, relaxed: list[str] | tuple[str, ...] = ()) -> bool:
+    relaxed = set(relaxed)
     genres = {genre.lower() for genre in split(movie.get("genres"))}
     rating = _finite_number(movie.get("rating"))
     vote_count = _finite_number(movie.get("vote_count", movie.get("votes")))
     popularity = _finite_number(movie.get("popularity"))
     return bool(
-        "family" not in genres
-        and rating is not None
-        and rating >= ARTHOUSE_MIN_RATING
-        and vote_count is not None
-        and ARTHOUSE_MIN_VOTES <= vote_count <= ARTHOUSE_MAX_VOTES
-        and (popularity is None or popularity <= ARTHOUSE_MAX_POPULARITY)
+        "drama" in genres
+        and (
+            "family" in relaxed
+            or not genres.intersection({"family", "animation"})
+        )
+        and (
+            "rating" in relaxed
+            or (rating is not None and rating >= ARTHOUSE_MIN_RATING)
+        )
+        and (
+            "votes" in relaxed
+            or (
+                vote_count is not None
+                and ARTHOUSE_MIN_VOTES <= vote_count <= ARTHOUSE_MAX_VOTES
+            )
+        )
+        and (
+            "popularity" in relaxed
+            or (popularity is not None and popularity <= ARTHOUSE_MAX_POPULARITY)
+        )
     )
 
 
@@ -2024,6 +2234,11 @@ def _festival_signal(movie: dict) -> bool:
 
 def _arthouse_rank_key(movie: dict, auteur_directors: set[str]) -> tuple:
     rating = _finite_number(movie.get("rating")) or 0
+    vote_count = _finite_number(movie.get("vote_count", movie.get("votes"))) or 0
+    rating_confidence = vote_count / (vote_count + 250)
+    confidence_adjusted_rating = (
+        rating_confidence * rating + (1 - rating_confidence) * ARTHOUSE_MIN_RATING
+    )
     popularity = _finite_number(movie.get("popularity"))
     if popularity is None or popularity <= 0:
         popularity = _finite_number(movie.get("vote_count", movie.get("votes"))) or float("inf")
@@ -2034,7 +2249,8 @@ def _arthouse_rank_key(movie: dict, auteur_directors: set[str]) -> tuple:
     )
     boost = (0.35 if is_festival_film else 0) + (0.2 if is_auteur_film else 0)
     return (
-        -(rating + boost),
+        -(confidence_adjusted_rating + boost),
+        -vote_count,
         popularity,
         -rating,
         -_finite_number(movie.get("score")) if _finite_number(movie.get("score")) is not None else 0,
@@ -2123,7 +2339,9 @@ def passes(
         return False
     if excluded_genres & genres:
         return False
-    if f.get("arthouse") and not _is_arthouse_eligible(m):
+    if f.get("arthouse") and not _is_arthouse_eligible(
+        m, f.get("arthouse_relaxed", [])
+    ):
         return False
 
     txt = norm_text(" ".join(filter(None, (
@@ -2206,7 +2424,6 @@ RELAXABLE_FILTER_GROUPS = {
     "runtime": ("max_runtime",),
     "rating": ("min_rating",),
     "theme": ("required_themes",),
-    "arthouse": ("arthouse",),
 }
 
 
@@ -2483,6 +2700,20 @@ def gather(
         local = search(vec, f, exclude, k, excluded_movies=excluded_movies)
     else:
         local = search(vec, f, exclude, k)
+    if f.get("arthouse"):
+        print(
+            "[FILTERS] arthouse discovery counts "
+            + json.dumps(
+                {
+                    "source": "local index",
+                    "index_movies": len(index().metas),
+                    "eligible_candidates": len(local),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            ),
+            flush=True,
+        )
     discovery_filters = bool(f.get("watch_providers") or f.get("companies"))
     if discovery_filters:
         local = []
@@ -2490,7 +2721,7 @@ def gather(
         local = sorted(local, key=lambda movie: _arthouse_rank_key(movie, auteur_directors))
     cands = local
     should_search_web = use_web and (
-        discovery_filters or _wants_web(f, local, need)
+        f.get("arthouse") or discovery_filters or _wants_web(f, local, need)
     )
     if should_search_web:
         pool, note = web_ranked(vec, f, exclude | {c["id"] for c in local})
@@ -2502,6 +2733,9 @@ def gather(
         web_candidates = []
         for web_movie in pool:
             local_movie = local_by_id.get(web_movie.get("id"))
+            if f.get("arthouse"):
+                web_candidates.append(web_movie)
+                continue
             if local_movie is None and f.get("movie_query"):
                 if not any(same_movie(web_movie, excluded) for excluded in excluded_movies):
                     web_candidates.append(web_movie)

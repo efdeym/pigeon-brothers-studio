@@ -525,9 +525,11 @@ class SearchSourceTests(unittest.TestCase):
             rec, "is_online", return_value=True
         ), patch.object(
             rec, "genre_maps", return_value=(
-                {"drama": 18, "family": 10751},
-                {18: "Drama", 10751: "Family"},
+                {"drama": 18, "animation": 16, "family": 10751},
+                {18: "Drama", 16: "Animation", 10751: "Family"},
             )
+        ), patch.object(
+            rec, "_local_tmdb_ids", return_value={1, 2, 3}
         ), patch.object(
             rec, "tmdb_get", return_value={"results": [movie], "total_pages": 1}
         ) as request:
@@ -536,13 +538,80 @@ class SearchSourceTests(unittest.TestCase):
         self.assertEqual("ok", note)
         self.assertEqual(1, len(found))
         discover = next(call for call in request.call_args_list if call.args[0] == "/discover/movie")
-        self.assertEqual("popularity.asc", discover.kwargs["sort_by"])
+        self.assertEqual("vote_average.desc", discover.kwargs["sort_by"])
         self.assertEqual(7.0, discover.kwargs["vote_average.gte"])
         self.assertEqual(50, discover.kwargs["vote_count.gte"])
         self.assertEqual(5000, discover.kwargs["vote_count.lte"])
-        self.assertEqual("10751", discover.kwargs["without_genres"])
+        self.assertEqual("18", discover.kwargs["with_genres"])
+        self.assertEqual("16,10751", discover.kwargs["without_genres"])
         self.assertEqual(120, found[0]["vote_count"])
         self.assertEqual(14.0, found[0]["popularity"])
+        self.assertEqual("web", found[0]["source"])
+
+    def test_arthouse_discovery_scans_past_page_five_and_logs_each_filter_stage(self):
+        movies = {
+            page: {
+                "id": 100 + page,
+                "title": f"Arthouse {page}",
+                "release_date": "2021-05-01",
+                "genre_ids": [18],
+                "overview": "An independent story long enough for the recommendation test.",
+                "vote_average": 8.0,
+                "vote_count": 120,
+                "popularity": 80.0 if page < 6 else 12.0,
+            }
+            for page in range(1, 7)
+        }
+
+        def tmdb_response(path, **params):
+            if path != "/discover/movie":
+                self.fail(f"Unexpected TMDB path: {path}")
+            page = params["page"]
+            return {"results": [movies[page]], "total_pages": 6}
+
+        output = io.StringIO()
+        with patch.object(rec, "TMDB_API_KEY", "fake-key"), patch.object(
+            rec, "is_online", return_value=True
+        ), patch.object(
+            rec, "genre_maps", return_value=(
+                {"drama": 18, "animation": 16, "family": 10751},
+                {18: "Drama", 16: "Animation", 10751: "Family"},
+            )
+        ), patch.object(
+            rec, "_local_tmdb_ids", return_value=set()
+        ), patch.object(
+            rec, "tmdb_get", side_effect=tmdb_response
+        ) as request, redirect_stdout(output):
+            found, note = rec.web_pool({"arthouse": True}, set())
+
+        self.assertEqual("ok", note)
+        self.assertEqual(["movie-106"], [item["id"] for item in found])
+        self.assertEqual(
+            {1, 2, 3, 4, 5, 6},
+            {
+                call.kwargs["page"]
+                for call in request.call_args_list
+                if call.args[0] == "/discover/movie"
+            },
+        )
+        self.assertIn('"source": "TMDB /discover/movie"', output.getvalue())
+        self.assertIn('"pages_fetched": 6', output.getvalue())
+        self.assertIn('"pages_scanned": 6', output.getvalue())
+        self.assertIn('"starting_pool": 6', output.getvalue())
+        self.assertIn('"after_rating": 6', output.getvalue())
+        self.assertIn('"after_vote_range": 6', output.getvalue())
+        self.assertIn('"after_popularity": 1', output.getvalue())
+        self.assertIn('"after_family_mainstream_exclusion": 1', output.getvalue())
+
+    def test_arthouse_relaxation_options_only_include_conditions_that_find_results(self):
+        def mocked_web_pool(filters, _exclude, **_kwargs):
+            has_results = filters.get("arthouse_relaxed") == ["votes"]
+            return ([{"id": "movie-1"}] if has_results else [], "ok")
+
+        with patch.object(rec, "web_pool", side_effect=mocked_web_pool):
+            choices = rec.arthouse_relaxation_options({"arthouse": True})
+
+        self.assertEqual(["votes"], choices)
 
     def test_platform_discovery_uses_region_or_providers_and_existing_filters(self):
         movie = {

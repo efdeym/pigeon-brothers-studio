@@ -60,6 +60,7 @@ export interface Filters {
   countries?: string[];
   exclude_countries?: string[];
   arthouse?: boolean;
+  arthouse_relaxed?: string[];
   person?: string;
   persons?: string[];
   persons_all?: boolean;

@@ -376,6 +376,85 @@ class ChatFilterTests(unittest.TestCase):
         self.assertIn("niş sanat sineması", response["reply"])
         self.assertIn("50–5000 oy", response["reply"])
 
+    def test_letterbox_request_is_arthouse_not_a_title_and_excludes_turkish_films(self):
+        text = (
+            "bana letterbox havalı gösterecek sanat filmlerini önerir misin "
+            "yabancı olsun türk olmasın"
+        )
+        filters = chat.parse_text(text, GENRES)["filters"]
+
+        self.assertTrue(filters["arthouse"])
+        self.assertEqual(["TR"], filters["exclude_countries"])
+        self.assertEqual("", chat._movie_request(text, []))
+        self.assertNotIn("movie_query", filters)
+        acknowledgement = chat.describe(filters, {}, True)
+        self.assertIn("Türkiye filmleri olmasın", acknowledgement)
+        self.assertEqual(1, acknowledgement.count("Türkiye"))
+        letterboxd_text = "Letterboxd'da havalı sanat filmleri öner"
+        self.assertTrue(chat.parse_text(letterboxd_text, GENRES)["filters"]["arthouse"])
+        self.assertEqual("", chat._movie_request(letterboxd_text, []))
+        self.assertEqual(
+            ["TR"], chat.parse_text("yabancı olsun", GENRES)["filters"]["exclude_countries"]
+        )
+
+    def test_acknowledgement_lists_all_active_filters_once(self):
+        filters = {
+            "arthouse": True,
+            "exclude_countries": ["TR"],
+            "genres": ["Drama"],
+            "max_runtime": 120,
+            "min_year": 2000,
+            "watch_providers": [8],
+            "companies": [2],
+        }
+
+        acknowledgement = chat.describe(filters, {}, True)
+
+        self.assertIn("niş sanat sineması", acknowledgement)
+        self.assertIn("Türkiye filmleri olmasın", acknowledgement)
+        self.assertEqual(1, acknowledgement.count("Türkiye"))
+        self.assertIn("seçilen tür: Dram", acknowledgement)
+        self.assertIn("en fazla 120 dk", acknowledgement)
+        self.assertIn("2000 ve sonrası", acknowledgement)
+        self.assertIn("platform kimlikleri: 8", acknowledgement)
+        self.assertIn("stüdyo kimlikleri: 2", acknowledgement)
+
+    def test_unmatched_movie_request_is_ignored_and_explained(self):
+        with patch.object(chat.rec, "facets", return_value={"genres": GENRES}), patch.object(
+            chat.rec, "people_in_text", return_value=[]
+        ), patch.object(chat.rec, "search_person", return_value=[]), patch.object(
+            chat.rec, "pick_model", return_value=None
+        ), patch.object(chat.rec, "resolve_movie_request", return_value=()), patch.object(
+            chat.rec, "web_status", return_value="ok"
+        ):
+            result = chat.run(
+                "refine", "bana Zorqblor filmi öner", "", {}, "Turkish", {}, "normal"
+            )
+
+        self.assertNotIn("movie_query", result["filters"])
+        self.assertNotIn("include_movie_ids", result["filters"])
+        self.assertIn("zorqblor", result["reply"].casefold())
+        self.assertIn("yok saydım", result["reply"])
+
+    def test_letterbox_request_only_sets_arthouse_and_country_filters(self):
+        text = (
+            "bana letterbox havalı gösterecek sanat filmlerini önerir misin "
+            "yabancı olsun türk olmasın"
+        )
+        with patch.object(chat.rec, "facets", return_value={"genres": GENRES}), patch.object(
+            chat.rec, "people_in_text", return_value=[]
+        ), patch.object(chat.rec, "search_person", return_value=[]), patch.object(
+            chat.rec, "pick_model", return_value=None
+        ), patch.object(chat.rec, "resolve_movie_request") as resolve_title:
+            result = chat.run("refine", text, "", {}, "Turkish", {}, "normal")
+
+        resolve_title.assert_not_called()
+        self.assertTrue(result["filters"]["arthouse"])
+        self.assertEqual(["TR"], result["filters"]["exclude_countries"])
+        self.assertNotIn("movie_query", result["filters"])
+        self.assertIn("niş sanat sineması", result["reply"])
+        self.assertIn("Türkiye filmleri olmasın", result["reply"])
+
     def test_friendship_theme_requires_a_theme_expression(self):
         self.assertEqual(
             ["arkadaslik"],
@@ -745,7 +824,7 @@ class ChatFilterTests(unittest.TestCase):
         self.assertIn("2001 ve sonrası", result["reply"])
         self.assertIn("Japonya", result["reply"])
 
-    def test_ui_filters_remain_active_without_being_acknowledged_as_chat_input(self):
+    def test_acknowledgement_includes_active_ui_filters(self):
         state = state_for("mood")
         result = chat.run(
             "refine",
@@ -757,7 +836,8 @@ class ChatFilterTests(unittest.TestCase):
             "normal",
         )
         self.assertEqual({"min_year": 2000, "country": "JP"}, result["filters"])
-        self.assertNotIn("2000", result["reply"])
+        self.assertIn("2000", result["reply"])
+        self.assertIn("Japonya", result["reply"])
 
     def test_all_skip_phrases_are_not_saved_in_mood_loved_or_person_slots(self):
         phrases = [

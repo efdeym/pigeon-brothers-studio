@@ -111,7 +111,10 @@ function describeFilters(f: Filters, tr: boolean): string {
   const countries = [...new Set([...(f.countries ?? []), ...(f.country ? [f.country] : [])])];
   if (countries.length) parts.push(`${tr ? "ülke" : "country"}: ${countries.join(", ")}`);
   if (f.exclude_countries?.length) {
-    parts.push(`${tr ? "ülke hariç" : "exclude country"}: ${f.exclude_countries.join(", ")}`);
+    const names = f.exclude_countries.map((country) =>
+      country === "TR" ? (tr ? "Türkiye" : "Turkey") : country
+    );
+    parts.push(tr ? `${names.join(", ")} filmleri olmasın` : `${names.join(", ")} films excluded`);
   }
   if (f.person) parts.push(`${tr ? "oyuncu/yönetmen" : "person"}: ${f.person}`);
   if (f.persons?.length) {
@@ -148,7 +151,32 @@ function describeFilters(f: Filters, tr: boolean): string {
   if (f.exclude_collections?.length) {
     parts.push(`${tr ? "hariç tutulan seri" : "excluded series"}: ${f.exclude_collections.join("/")}`);
   }
-  if (f.arthouse) parts.push(tr ? "niş sanat sineması" : "arthouse");
+  if (f.movie_query) parts.push(`${tr ? "film/seri" : "movie/series"}: ${f.movie_query}`);
+  else if (f.include_movie_ids?.length) {
+    parts.push(`${tr ? "film kimlikleri" : "movie IDs"}: ${f.include_movie_ids.join(", ")}`);
+  }
+  if (f.watch_providers?.length) {
+    const names = f.watch_providers.map((id) => f.provider_names?.[String(id)] ?? String(id));
+    parts.push(`${tr ? "platform" : "platform"}: ${names.join("/")}`);
+  }
+  if (f.companies?.length) {
+    const names = f.companies.map((id) => f.company_names?.[String(id)] ?? String(id));
+    parts.push(`${tr ? "stüdyo" : "studio"}: ${names.join("/")}`);
+  }
+  if (f.arthouse) {
+    const relaxed = new Set(f.arthouse_relaxed ?? []);
+    const relaxLabels = [
+      relaxed.has("rating") ? (tr ? "puan sınırı gevşetildi" : "rating relaxed") : "",
+      relaxed.has("votes") ? (tr ? "oy aralığı genişletildi" : "vote range widened") : "",
+      relaxed.has("popularity") ? (tr ? "popülerlik sınırı gevşetildi" : "popularity relaxed") : "",
+      relaxed.has("family") ? (tr ? "aile/animasyon filmleri dahil" : "family/animation films included") : "",
+    ].filter(Boolean);
+    parts.push(
+      `${tr
+        ? "niş sanat sineması (TMDB puanı ≥7, 50–5000 oy, popülerlik ≤50; aile/animasyon hariç)"
+        : "arthouse (TMDB rating ≥7, 50–5000 votes, popularity ≤50; no family or animation)"}${relaxLabels.length ? ` (${relaxLabels.join(", ")})` : ""}`
+    );
+  }
   return parts.join(", ");
 }
 
@@ -440,45 +468,66 @@ const setYears = (a?: number, b?: number) => {
         unresolved_people?: string[];
         suggestions?: Record<string, string>;
         required_themes?: string[];
+        arthouse_relaxable?: string[];
         actors?: string[];
         relaxable?: string[];
       })
       : null;
-    const relaxationChoices = (filters: Filters): Chip[] => {
+    const relaxationChoices = (
+      filters: Filters,
+      diagnosedArthouse?: string[],
+      arthouseOnly = false,
+    ): Chip[] => {
       const choices: Chip[] = [];
-      if (filters.min_year != null || filters.max_year != null) {
-        const era = filters.min_year != null && filters.max_year != null
-          ? `${filters.min_year}-${filters.max_year}`
-          : filters.min_year != null
-            ? `${filters.min_year}+`
-            : `<=${filters.max_year}`;
-        choices.push({
-          id: "relax:era",
-          label: tr(`Remove ${era} year filter`, `${era} dönem filtresini kaldır`),
-        });
+      if (!arthouseOnly) {
+        if (filters.min_year != null || filters.max_year != null) {
+          const era = filters.min_year != null && filters.max_year != null
+            ? `${filters.min_year}-${filters.max_year}`
+            : filters.min_year != null
+              ? `${filters.min_year}+`
+              : `<=${filters.max_year}`;
+          choices.push({
+            id: "relax:era",
+            label: tr(`Remove ${era} year filter`, `${era} dönem filtresini kaldır`),
+          });
+        }
+        for (const genre of filters.mood_genres ?? []) {
+          choices.push({
+            id: `relax:mood-genre:${encodeURIComponent(genre)}`,
+            label: tr(`Remove mood genre: ${genre}`, `Ruh hâli türünü kaldır: ${genre}`),
+          });
+        }
+        for (const genre of filters.genres ?? []) {
+          choices.push({
+            id: `relax:genre:${encodeURIComponent(genre)}`,
+            label: tr(`Remove selected genre: ${genre}`, `Seçilen türü kaldır: ${genre}`),
+          });
+        }
+        if (filters.watch_providers?.length) {
+          choices.push({
+            id: "relax:platform",
+            label: tr("Remove platform filter", "Platform filtresini kaldır"),
+          });
+        }
+        if (filters.companies?.length) {
+          choices.push({
+            id: "relax:studio",
+            label: tr("Remove studio filter", "Stüdyo filtresini kaldır"),
+          });
+        }
       }
-      for (const genre of filters.mood_genres ?? []) {
-        choices.push({
-          id: `relax:mood-genre:${encodeURIComponent(genre)}`,
-          label: tr(`Remove mood genre: ${genre}`, `Ruh hâli türünü kaldır: ${genre}`),
-        });
-      }
-      for (const genre of filters.genres ?? []) {
-        choices.push({
-          id: `relax:genre:${encodeURIComponent(genre)}`,
-          label: tr(`Remove selected genre: ${genre}`, `Seçilen türü kaldır: ${genre}`),
-        });
-      }
-      if (filters.watch_providers?.length) {
-        choices.push({
-          id: "relax:platform",
-          label: tr("Remove platform filter", "Platform filtresini kaldır"),
-        });
-      }
-      if (filters.companies?.length) {
-        choices.push({
-          id: "relax:studio",
-          label: tr("Remove studio filter", "Stüdyo filtresini kaldır"),
+      if (filters.arthouse) {
+        const relaxed = new Set(filters.arthouse_relaxed ?? []);
+        const arthouseOptions = [
+          ["rating", tr("Relax the rating threshold", "Puan sınırını gevşet")],
+          ["votes", tr("Widen the vote range", "Oy aralığını genişlet")],
+          ["popularity", tr("Relax the popularity threshold", "Popülerlik sınırını gevşet")],
+          ["family", tr("Include family/animation films", "Aile/animasyon filmlerini dahil et")],
+        ] as const;
+        arthouseOptions.forEach(([key, label]) => {
+          if (!relaxed.has(key) && diagnosedArthouse?.includes(key)) {
+            choices.push({ id: `relax:arthouse:${key}`, label });
+          }
         });
       }
       return choices;
@@ -550,7 +599,7 @@ const setYears = (a?: number, b?: number) => {
         theme === "yilbasi" ? tr("Christmas / New Year's", "Yılbaşı / Noel") : theme
       );
       const theme = themes.join(", ") || tr("holiday", "yılbaşı");
-      const choices = relaxationChoices(active);
+      const choices = relaxationChoices(active, d?.arthouse_relaxable);
       return {
         text: tr(
           `I couldn't find a film matching the ${theme} theme. Choose a filter below to relax while keeping the theme.`,
@@ -567,7 +616,7 @@ const setYears = (a?: number, b?: number) => {
           `${actors} oyuncularının ikisinin de yer aldığı ve diğer filtrelere uyan bir film bulamadım. Hangi filtreyi değiştirmek istersin?`,
         ),
         chips: [
-          ...relaxationChoices(active),
+          ...relaxationChoices(active, d?.arthouse_relaxable),
           { id: "ui:new", label: tr("New chat", "Yeni sohbet") },
         ],
       };
@@ -575,7 +624,11 @@ const setYears = (a?: number, b?: number) => {
     if (d?.code === "NO_MATCH") {
       const w = d.web ?? "";
       const effectiveFilters = active;
-      const relaxChips = relaxationChoices(effectiveFilters);
+      const relaxChips = relaxationChoices(
+        effectiveFilters,
+        d?.arthouse_relaxable,
+        Boolean(effectiveFilters.arthouse),
+      );
       const why =
         w === "off" ? tr("Internet search is switched off (checkbox in the filters).", "İnternet araması kapalı (filtrelerdeki kutu).")
         : w === "no_key" ? tr("Internet search is on, but the backend has no TMDB key. Put your key in keys.bat and start the backend with run_backend.bat.", "İnternet araması açık ama backend'de TMDB anahtarı yok. Anahtarını keys.bat dosyasına yaz ve backend'i run_backend.bat ile başlat.")
@@ -584,14 +637,36 @@ const setYears = (a?: number, b?: number) => {
         : w === "ok" ? tr("I searched the internet too and found nothing.", "İnternette de aradım, bir şey bulamadım.")
         : "";
       const fl = describeFilters(effectiveFilters, langRef.current === "Turkish");
+      const noMatchMessages: string[] = [];
+      if (effectiveFilters.arthouse) {
+        const arthouseMessage = d?.arthouse_relaxable === undefined
+          ? tr(
+            "I couldn't diagnose individual arthouse criteria because web discovery isn't available.",
+            "Web keşfi kullanılamadığı için niş sanat sineması ölçütlerini ayrı ayrı teşhis edemedim.",
+          )
+          : d.arthouse_relaxable.length
+            ? tr(
+              "I couldn't find films matching the niche arthouse criteria. The options below are the conditions whose removal found candidates.",
+              "Niş sanat sineması ölçütlerine uyan film bulamadım. Aşağıdaki seçenekler, kaldırıldığında aday bulunan koşullardır.",
+            )
+            : tr(
+              "I couldn't find films matching the niche arthouse criteria. Removing any one arthouse condition alone found no candidates; other filters may be limiting the search.",
+              "Niş sanat sineması ölçütlerine uyan film bulamadım. Tek bir niş sanat koşulunu kaldırmak da aday bulmadı; aramayı diğer filtreler sınırlıyor olabilir.",
+            );
+        noMatchMessages.push(arthouseMessage);
+      }
+      if (effectiveFilters.watch_providers?.length || effectiveFilters.companies?.length) {
+        noMatchMessages.push(tr(
+          "No films match the selected platform/studio and the other filters. Which filter would you like to loosen?",
+          "Seçili platform/stüdyo ve diğer filtrelerle eşleşen film bulamadım. Hangi filtreyi gevşetmek istersin?",
+        ));
+      }
+      if (!noMatchMessages.length) {
+        noMatchMessages.push(tr("No film matches all your filters.", "Filtrelerinin hepsine uyan film bulamadım."));
+      }
       return {
         text: [
-          effectiveFilters.watch_providers?.length || effectiveFilters.companies?.length
-            ? tr(
-              "No films match the selected platform/studio and the other filters. Which filter would you like to loosen?",
-              "Seçili platform/stüdyo ve diğer filtrelerle eşleşen film bulamadım. Hangi filtreyi gevşetmek istersin?",
-            )
-            : tr("No film matches all your filters.", "Filtrelerinin hepsine uyan film bulamadım."),
+          ...noMatchMessages,
           fl && tr(`Active filters: ${fl}.`, `Etkin filtreler: ${fl}.`),
           why,
           exclusionWarning,
@@ -930,6 +1005,11 @@ const setYears = (a?: number, b?: number) => {
         delete nextFilters.watch_providers;
       } else if (c.id === "relax:studio") {
         delete nextFilters.companies;
+      } else if (c.id.startsWith("relax:arthouse:")) {
+        const option = c.id.slice("relax:arthouse:".length);
+        nextFilters.arthouse_relaxed = [
+          ...new Set([...(nextFilters.arthouse_relaxed ?? []), option]),
+        ];
       }
       syncFilters(nextFilters);
       void run(lr.base, nextFilters, lr.said, nextFilters);
