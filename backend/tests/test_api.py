@@ -43,6 +43,77 @@ class TestFilmAPI(unittest.TestCase):
         )
         self.assertFalse(_candidate_source_allowed(web_pick, {}, True))
 
+    def test_now_showing_uses_region_and_selected_genre_filters(self):
+        from unittest.mock import patch
+
+        movie = {
+            "id": 123,
+            "title": "Örnek Film",
+            "release_date": "2026-12-01",
+            "vote_average": 7.5,
+            "genre_ids": [35],
+            "overview": "Türkçe özet.",
+            "poster_path": "/poster.jpg",
+        }
+        with patch("main.rec.web_status", return_value="ok"), patch(
+            "main.rec.tmdb_get", return_value={"results": [movie]}
+        ) as tmdb_get:
+            response = self.client.get(
+                "/api/now-showing",
+                params=[
+                    ("region", "TR"),
+                    ("genres", "Comedy"),
+                    ("genres", "Drama"),
+                    ("exclude_genres", "Horror"),
+                ],
+            )
+            response_all = self.client.get(
+                "/api/now-showing",
+                params=[
+                    ("region", "TR"),
+                    ("genres", "Comedy"),
+                    ("genres", "Drama"),
+                    ("genres_all", "true"),
+                ],
+            )
+
+        self.assertEqual(response.status_code, 200)
+        args, kwargs = tmdb_get.call_args_list[0]
+        self.assertEqual(args, ("/discover/movie",))
+        self.assertEqual(kwargs["region"], "TR")
+        self.assertEqual(kwargs["with_genres"], "35|18")
+        self.assertEqual(kwargs["without_genres"], "27")
+        self.assertEqual(kwargs["with_release_type"], "2|3")
+        self.assertEqual(kwargs["language"], "tr-TR")
+        self.assertEqual(response.json()["picks"][0]["countries"], ["Türkiye"])
+        self.assertEqual(response.json()["picks"][0]["synopsis"], "Türkçe özet.")
+        self.assertEqual(response_all.status_code, 200)
+        self.assertEqual(tmdb_get.call_args_list[1].kwargs["with_genres"], "35,18")
+
+    def test_auto_generated_chat_title_updates_until_manually_renamed(self):
+        db.save_chat("title-test", "Old first-message title", {"items": []})
+        db.save_chat("title-test", "Kısa Türkçe başlık", {"items": []})
+        self.assertEqual(db.get_chat("title-test")["title"], "Kısa Türkçe başlık")
+
+        db.rename_chat("title-test", "Elle verilen başlık")
+        db.save_chat("title-test", "Yeni model başlığı", {"items": []})
+        self.assertEqual(db.get_chat("title-test")["title"], "Elle verilen başlık")
+
+    def test_chat_title_is_generated_in_turkish(self):
+        from unittest.mock import patch
+
+        with patch("main.rec.pick_model", return_value="test-model"), patch(
+            "main.ollama.chat",
+            return_value={"message": {"content": "Tom Holland filmleri"}},
+        ):
+            response = self.client.post(
+                "/api/chat-title",
+                json={"text": "Recommend a movie starring Tom Holland"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"title": "Tom Holland filmleri"})
+
     def feedback(self, title_id, title, action):
         return self.client.post(
             "/api/feedback",

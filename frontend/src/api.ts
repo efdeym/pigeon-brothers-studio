@@ -11,6 +11,7 @@ import type {
   ChatSession,
   ChatSaveBody,
   ChatRenameBody,
+  ChatTitleBody,
 } from "./types";
 
 export const API = import.meta.env.VITE_API_URL ?? "http://127.0.0.1:8000";
@@ -66,6 +67,14 @@ export const getWatched = () => call<Title[]>("/api/watched");
 export const getHealth = () => call<Health>("/api/health");
 export const getModels = () => call<{ models: string[]; default: string | null }>("/api/models");
 export const getFacets = () => call<Facets>("/api/facets");
+export const getNowShowing = (params: { region: string; genres: string[]; genres_all: boolean; exclude_genres: string[] }) => {
+  const query = new URLSearchParams({ region: params.region, genres_all: String(params.genres_all) });
+  params.genres.forEach((genre) => query.append("genres", genre));
+  params.exclude_genres.forEach((genre) => query.append("exclude_genres", genre));
+  return call<{ picks: Title[] }>(`/api/now-showing?${query}`);
+};
+export const generateChatTitle = (body: ChatTitleBody) =>
+  call<{ title: string }>("/api/chat-title", post(body));
 export const searchPeople = (text: string) => call<string[]>(`/api/people?q=${q(text)}`);
 export const searchTitles = (text: string) =>
   call<{ id: string; title: string; year: number }[]>(`/api/titles?q=${q(text)}`);

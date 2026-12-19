@@ -16,6 +16,7 @@ interface Props {
   onSwap: () => void;
   onSeen: () => void;
   onDislike: () => void;
+  nowShowing?: boolean;
 }
 
 
@@ -37,6 +38,7 @@ interface Buzz {
     onSwap,
     onSeen,
     onDislike,
+    nowShowing = false,
   }: Props) {
   const [imdb, setImdb] = useState<number | null>(t.imdb_rating);
   const [buzz, setBuzz] = useState<Buzz | null>(null);
@@ -132,13 +134,13 @@ interface Buzz {
       )}
       <div className="mt-3 rounded-sm border-l-4 border-amber bg-amber/10 p-2 text-sm">
         <span className="font-display text-xs tracking-wider text-amber">
-          {lang === "Turkish" ? "SENİN İÇİN NEDEN UYGUN: " : "WHY IT FITS YOU: "}
+          {nowShowing ? "VİZYONDA: " : lang === "Turkish" ? "SENİN İÇİN NEDEN UYGUN: " : "WHY IT FITS YOU: "}
         </span>
         {t.why}
       </div>
       <p className="mt-2 text-xs text-cream/75">{t.synopsis}</p>
 
-      <div className="mt-3 flex flex-wrap gap-1.5">
+      {!nowShowing && <div className="mt-3 flex flex-wrap gap-1.5">
         <a className={link} href={`https://www.google.com/search?q=${query}`} target="_blank" rel="noreferrer">🔎 Google</a>
         <a className={link} href={imdbUrl} target="_blank" rel="noreferrer">IMDb</a>
         <a className={link} href={lbUrl} target="_blank" rel="noreferrer">Letterboxd</a>
@@ -147,7 +149,7 @@ interface Buzz {
             ? lang === "Turkish" ? "Yorumlar aranıyor…" : "Searching…"
             : lang === "Turkish" ? "İzleyiciler ne diyor?" : "What do people say?"}
         </button>
-      </div>
+      </div>}
       {buzz && !buzz.loading && (
         <div className="mt-2 rounded-sm border border-gold/30 bg-white/5 p-2 text-xs">
           {buzz.error ? (
@@ -167,7 +169,7 @@ interface Buzz {
         </div>
       )}
 
-            <div className="mt-3 grid grid-cols-2 gap-2">
+            {!nowShowing && <div className="mt-3 grid grid-cols-2 gap-2">
         <button
           onClick={onWatch}
           disabled={busy}
@@ -210,15 +212,27 @@ interface Buzz {
             ? lang === "Turkish" ? "Beğenilmedi" : "Disliked"
             : lang === "Turkish" ? "Beğenmedim" : "Dislike"}
         </button>
-      </div>
+      </div>}
 
-      <button
+      {nowShowing && (
+        <button
+          onClick={onWatch}
+          disabled={busy}
+          className={`mt-3 rounded-sm border px-2 py-2 font-mono text-sm transition ${
+            saved ? "border-amber bg-amber text-black" : "border-gold/60 text-gold hover:bg-gold/10"
+          }`}
+        >
+          🍿 {saved ? "Kaydedildi" : "İzleme listesi"}
+        </button>
+      )}
+
+      {!nowShowing && <button
         onClick={onSeen}
         disabled={busy}
         className="mt-2 font-mono text-sm text-cream/50 underline hover:text-cream"
       >
         {lang === "Turkish" ? "Bunu zaten izledim" : "I've already seen this"}
-      </button>
+      </button>}
     </motion.article>
   );
 }

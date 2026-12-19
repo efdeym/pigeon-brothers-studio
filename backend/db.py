@@ -199,10 +199,6 @@ def save_chat(
 
             title = CASE
                 WHEN chat_sessions.title_manual = 0
-                AND chat_sessions.title IN (
-                    'New chat',
-                    'Yeni sohbet'
-                )
                 AND excluded.title NOT IN (
                     'New chat',
                     'Yeni sohbet'

@@ -1,11 +1,10 @@
-import { useState } from "react";
-import { Bookmark, Lightbulb, LightbulbOff, Volume2, VolumeX } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Lightbulb, LightbulbOff, Volume2, VolumeX } from "lucide-react";
 import { useCinemaAudio } from "../hooks/useCinemaAudio";
 
 interface Props {
   dim: boolean;
   onToggleDim: () => void;
-  onWatchlist: () => void;
 }
 
 function Row(p: {
@@ -34,18 +33,31 @@ function Row(p: {
   );
 }
 
-export default function ControlBar({ dim, onToggleDim, onWatchlist }: Props) {
+export default function ControlBar({ dim, onToggleDim }: Props) {
   const { settings: s, update } = useCinemaAudio();
   const [open, setOpen] = useState(false);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const btn =
     "flex items-center gap-1.5 rounded-sm border border-gold/60 bg-black/60 px-3 py-1.5 font-mono text-xs tracking-wider text-gold backdrop-blur transition hover:bg-gold/10";
   const allMuted = s.sfxMuted && s.ambientMuted;
+  useEffect(() => {
+    if (!open) return;
+    const closeOnOutsideClick = (event: PointerEvent) => {
+      if (!panelRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOnOutsideClick);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsideClick);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [open]);
   return (
     <div className="fixed right-3 top-3 z-30 flex flex-wrap justify-end gap-2">
-      <button className={btn} onClick={onWatchlist}>
-        <Bookmark size={14} /> WATCHLIST
-      </button>
-      <div className="relative">
+      <div className="relative" ref={panelRef}>
         <button className={btn} onClick={() => setOpen((o) => !o)}>
           {allMuted ? <VolumeX size={14} /> : <Volume2 size={14} />} SOUND
         </button>

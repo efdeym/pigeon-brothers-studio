@@ -1,7 +1,7 @@
-export type ModeKind = "new" | "chat" | "undecided" | "quiz" | "zodiac" | "watched" | "films";
+export type ModeKind = "new" | "chat" | "undecided" | "quiz" | "zodiac" | "watched" | "films" | "now-showing";
 
 const MODES: { kind: ModeKind; icon: string; title: string; tag: string }[] = [
-  { kind: "chat", icon: "💬", title: "Chat", tag: "I ask, you answer" },
+  { kind: "now-showing", icon: "🎞️", title: "Vizyondakiler", tag: "Şu anda sinemalarda" },
   { kind: "undecided", icon: "🤷", title: "Can't decide?", tag: "Tell me a film you love" },
   { kind: "quiz", icon: "🎲", title: "Vibe Test", tag: "4 questions, 1 archetype" },
   { kind: "zodiac", icon: "🔮", title: "Zodiac", tag: "Your sign picks the film" },

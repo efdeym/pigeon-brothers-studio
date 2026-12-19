@@ -12,6 +12,7 @@ import {
   getHealth,
   getModels,
   getWatchlist,
+  generateChatTitle,
   recommend,
   localizePicks,
   sendChat,
@@ -26,6 +27,7 @@ import Curtains from "./components/Curtains";
 import EmblemReveal from "./components/EmblemReveal";
 import FilterPanel from "./components/FilterPanel";
 import ChatHistory from "./components/ChatHistory";
+import NowShowingModal from "./components/NowShowingModal";
 import ModePanel from "./components/ModePanel";
 import type { ModeKind } from "./components/ModePanel";
 import MyFilmsModal from "./components/MyFilmsModal";
@@ -276,6 +278,7 @@ export default function App() {
   const [disliked, setDisliked] = useState<Set<string>>(new Set(restoredSession?.disliked ?? []));
   const [busyId, setBusyId] = useState<string | null>(null);
   const [filmsOpen, setFilmsOpen] = useState(false);
+  const [nowShowingOpen, setNowShowingOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
   const [lang, setLangState] = useState<Lang>(restoredSession?.lang ?? "English"); // English until the viewer writes Turkish
   const [stage, setStageState] = useState<Stage>(restoredSession?.stage ?? "idle");
@@ -285,6 +288,7 @@ export default function App() {
   const [openingChat, setOpeningChat] = useState(false);
   const [managingChat, setManagingChat] = useState(false);
   const saveQueue = useRef<Promise<void>>(Promise.resolve());
+  const chatTitles = useRef(new Map<string, Promise<string>>());
   const queuedSnapshots = useRef(new Map<string, string>());
   const [saveError, setSaveError] = useState("");
   const [history, setHistory] = useState<ChatSummary[]>([]);
@@ -570,11 +574,24 @@ const setYears = (a?: number, b?: number) => {
     if (queuedSnapshots.current.get(activeChatId) === serialized) return;
     queuedSnapshots.current.set(activeChatId, serialized);
     const first = items.find(it => it.kind === "user");
-    const title = (first?.kind === "user" ? first.text.trim() : "") || (lang === "Turkish" ? "Yeni sohbet" : "New chat");
-  
     const chatId = activeChatId;
+    let titlePromise = Promise.resolve("Yeni sohbet");
+    if (first?.kind === "user") {
+      titlePromise = chatTitles.current.get(chatId) ?? generateChatTitle({ text: first.text, model: model || undefined })
+        .then((result) => {
+          if (!result.title.trim()) throw new Error("The title service returned an empty title.");
+          return result.title.trim();
+        })
+        .catch((error: unknown) => {
+          console.error("Could not generate a Turkish chat title", error);
+          chatTitles.current.delete(chatId);
+          throw error;
+        });
+      chatTitles.current.set(chatId, titlePromise);
+    }
     saveQueue.current = saveQueue.current.then(async () => {
       try {
+        const title = await titlePromise;
         const savedChat = await saveChat(chatId, { title: title.slice(0, 100), payload });
         setHistory(prev => [savedChat, ...prev.filter(c => c.id !== chatId)]);
         setSaveError("");
@@ -1023,6 +1040,7 @@ const handleDeleteChat = async (chatId: string) => {
   function startMode(k: ModeKind) {
     if (busy || busyId !== null) return;
     if (k === "films") return setFilmsOpen(true);
+    if (k === "now-showing") return setNowShowingOpen(true);
     if (k === "new") {
       setActiveChatId(crypto.randomUUID());
       resetAll();
@@ -1165,7 +1183,7 @@ const handleDeleteChat = async (chatId: string) => {
           transition={{ duration: 3, repeat: Infinity }}
         />
       )}
-      {curtainDone && <ControlBar dim={dim} onToggleDim={() => setDim((d) => !d)} onWatchlist={() => setFilmsOpen(true)} />}
+      {curtainDone && <ControlBar dim={dim} onToggleDim={() => setDim((d) => !d)} />}
 
       <main className="relative mx-auto max-w-[1500px] px-3 pb-6 pt-16">
         <h1 className="mb-4 text-center font-display text-2xl font-extrabold tracking-[0.2em] text-gold drop-shadow-[0_0_12px_rgba(212,175,55,0.5)] sm:text-3xl">
@@ -1392,6 +1410,15 @@ onDelete={(id) => void handleDeleteChat(id)}
         onRecommend={() => startMode("watched")}
         onWatchlistChanged={(ids) => setSaved(new Set(ids))}
       />
+      {nowShowingOpen && (
+        <NowShowingModal
+          countries={facets?.countries ?? []}
+          filters={filters}
+          saved={saved}
+          onWatch={(title) => void toggleWatch(title)}
+          onClose={() => setNowShowingOpen(false)}
+        />
+      )}
       <AIPanel open={aiOpen} onClose={() => setAiOpen(false)} models={models} model={model} setModel={setModel} activeModel={health?.model ?? null} />
     </div>
   );

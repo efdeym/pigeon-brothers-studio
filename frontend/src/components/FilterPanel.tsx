@@ -1,4 +1,6 @@
+import { useState } from "react";
 import { FALLBACK_COUNTRIES } from "../data/countries";
+import { countryOptions, normalizeSearch } from "../data/countryOptions";
 import type { Facets, Filters } from "../types";
 import YearStrip from "./YearStrip";
 
@@ -22,6 +24,7 @@ interface Props {
 const sel = "mt-1 w-full rounded-sm border border-gold/40 bg-black px-3 py-2 text-base text-gold focus:border-amber focus:outline-none";
 const lab = "block text-sm text-cream/80";
 const checkbox = "h-4 w-4 accent-amber [color-scheme:dark]";
+const searchInput = "mt-1 w-full rounded-sm border border-gold/70 bg-[#292929] px-3 py-2 text-sm text-cream placeholder:text-cream/45 focus:border-amber focus:outline-none";
 
 const WEB_TEXT: Record<string, string> = {
   no_key: "No TMDB key in the backend, so internet search can't run. Copy keys.bat.example to keys.bat, add your key, and start with run_backend.bat.",
@@ -33,10 +36,22 @@ export default function FilterPanel(p: Props) {
   const num = (v: string) => (v ? Number(v) : undefined);
   const thisYear = new Date().getFullYear();
   const active = Object.keys(f).length;
-  const countryOptions = facets?.countries ?? FALLBACK_COUNTRIES;
+  const countries = facets?.countries ?? FALLBACK_COUNTRIES;
   const selectedGenres = f.genres ?? [];
   const selectedAvoidGenres = f.exclude_genres ?? [];
   const selectedCountries = [...new Set([...(f.countries ?? []), ...(f.country ? [f.country] : [])])];
+  const [genreSearch, setGenreSearch] = useState("");
+  const [avoidSearch, setAvoidSearch] = useState("");
+  const [countrySearch, setCountrySearch] = useState("");
+  const countryChoices = countryOptions(countries);
+  const genreChoices = Array.from(new Set([...(facets?.genres ?? []), ...selectedGenres]));
+  const visibleGenres = genreChoices.filter((genre) => normalizeSearch(genre).includes(normalizeSearch(genreSearch)));
+  const visibleAvoidGenres = (facets?.genres ?? []).filter((genre) => normalizeSearch(genre).includes(normalizeSearch(avoidSearch)));
+  const visibleCountries = countryChoices.filter((country) =>
+    normalizeSearch(country.name).includes(normalizeSearch(countrySearch)),
+  );
+  const optionClass = (selected: boolean) =>
+    `flex items-center gap-2 rounded-sm border px-2 py-1 ${selected ? "border-[#E8C547] bg-[#D4AF37]/10" : "border-transparent"}`;
   const toggleValue = (selected: string[], value: string, checked: boolean) => {
     const next = new Set(selected);
     if (checked) next.add(value);
@@ -60,8 +75,9 @@ export default function FilterPanel(p: Props) {
 
       <fieldset className={lab}>
         <legend>Genre <span className="text-xs text-cream/50">(choose any number)</span></legend>
-        <div className="mt-1 max-h-40 overflow-y-auto rounded-sm border border-gold/40 bg-black px-3 py-2">
-          <label className="flex items-center gap-2 py-1">
+        <input aria-label="Search genres" value={genreSearch} onChange={(e) => setGenreSearch(e.target.value)} placeholder="Search genres..." className={searchInput} />
+        <div className="mt-1 max-h-40 overflow-y-auto rounded-sm border border-gold/40 bg-black px-2 py-2">
+          <label className={optionClass(selectedGenres.length === 0)}>
             <input
               type="checkbox"
               className={checkbox}
@@ -70,8 +86,8 @@ export default function FilterPanel(p: Props) {
             />
             Any genre
           </label>
-          {Array.from(new Set([...(facets?.genres ?? []), ...selectedGenres])).map((genre) => (
-            <label key={genre} className="flex items-center gap-2 py-1">
+          {visibleGenres.map((genre) => (
+            <label key={genre} className={optionClass(selectedGenres.includes(genre))}>
               <input
                 type="checkbox"
                 className={checkbox}
@@ -85,8 +101,9 @@ export default function FilterPanel(p: Props) {
       </fieldset>
       <fieldset className={lab}>
         <legend>Avoid genre <span className="text-xs text-cream/50">(choose any number)</span></legend>
-        <div className="mt-1 max-h-32 overflow-y-auto rounded-sm border border-gold/40 bg-black px-3 py-2">
-          <label className="flex items-center gap-2 py-1">
+        <input aria-label="Search avoid genres" value={avoidSearch} onChange={(e) => setAvoidSearch(e.target.value)} placeholder="Search genres..." className={searchInput} />
+        <div className="mt-1 max-h-32 overflow-y-auto rounded-sm border border-gold/40 bg-black px-2 py-2">
+          <label className={optionClass(selectedAvoidGenres.length === 0)}>
             <input
               type="checkbox"
               className={checkbox}
@@ -95,8 +112,8 @@ export default function FilterPanel(p: Props) {
             />
             Nothing to avoid
           </label>
-          {facets?.genres.map((genre) => (
-            <label key={genre} className="flex items-center gap-2 py-1">
+          {visibleAvoidGenres.map((genre) => (
+            <label key={genre} className={optionClass(selectedAvoidGenres.includes(genre))}>
               <input
                 type="checkbox"
                 className={checkbox}
@@ -113,8 +130,9 @@ export default function FilterPanel(p: Props) {
       </fieldset>
       <fieldset className={lab}>
         <legend>Country <span className="text-xs text-cream/50">(choose any number)</span></legend>
-        <div className="mt-1 max-h-40 overflow-y-auto rounded-sm border border-gold/40 bg-black px-3 py-2">
-          <label className="flex items-center gap-2 py-1">
+        <input aria-label="Search countries" value={countrySearch} onChange={(e) => setCountrySearch(e.target.value)} placeholder="Search countries..." className={searchInput} />
+        <div className="mt-1 max-h-40 overflow-y-auto rounded-sm border border-gold/40 bg-black px-2 py-2">
+          <label className={optionClass(selectedCountries.length === 0)}>
             <input
               type="checkbox"
               className={checkbox}
@@ -123,8 +141,8 @@ export default function FilterPanel(p: Props) {
             />
             Any country
           </label>
-          {countryOptions.map((country) => (
-            <label key={country.code} className="flex items-center gap-2 py-1">
+          {visibleCountries.map((country) => (
+            <label key={country.code} className={optionClass(selectedCountries.includes(country.code))}>
               <input
                 type="checkbox"
                 className={checkbox}

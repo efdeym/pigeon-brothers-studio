@@ -149,6 +149,34 @@ class ChatRenameIn(BaseModel):
     title: str
 
 
+class ChatTitleIn(BaseModel):
+    text: str
+    model: str | None = None
+
+
+NOW_SHOWING_GENRE_IDS = {
+    "action": 28,
+    "adventure": 12,
+    "animation": 16,
+    "comedy": 35,
+    "crime": 80,
+    "documentary": 99,
+    "drama": 18,
+    "family": 10751,
+    "fantasy": 14,
+    "history": 36,
+    "horror": 27,
+    "music": 10402,
+    "mystery": 9648,
+    "romance": 10749,
+    "science fiction": 878,
+    "tv movie": 10770,
+    "thriller": 53,
+    "war": 10752,
+    "western": 37,
+}
+
+
 @app.get("/api/health")
 def health():
     try:
@@ -174,6 +202,122 @@ def facets():
         return rec.facets()
     except Exception as err:  # noqa: BLE001
         raise HTTPException(503, f"Film index not ready: run python ingest.py ({err})") from err
+
+
+@app.get("/api/now-showing")
+def now_showing(
+    region: str = Query(..., min_length=2, max_length=2),
+    genres: list[str] = Query(default=[]),
+    genres_all: bool = False,
+    exclude_genres: list[str] = Query(default=[]),
+):
+    region = region.upper()
+    if not region.isascii() or not region.isalpha():
+        raise HTTPException(400, "Invalid country code")
+    if rec.web_status() != "ok":
+        raise HTTPException(503, "TMDB bağlantısı vizyondaki filmleri yüklemek için hazır değil.")
+
+    genre_ids = [
+        NOW_SHOWING_GENRE_IDS[rec.norm_text(genre)]
+        for genre in genres
+        if rec.norm_text(genre) in NOW_SHOWING_GENRE_IDS
+    ]
+    excluded_genre_ids = [
+        NOW_SHOWING_GENRE_IDS[rec.norm_text(genre)]
+        for genre in exclude_genres
+        if rec.norm_text(genre) in NOW_SHOWING_GENRE_IDS
+    ]
+    today = datetime.date.today()
+    params = {
+        "language": "tr-TR",
+        "region": region,
+        "primary_release_date.gte": (today - datetime.timedelta(days=60)).isoformat(),
+        "primary_release_date.lte": today.isoformat(),
+        "with_release_type": "2|3",
+        "sort_by": "popularity.desc",
+        "page": 1,
+    }
+    if genre_ids:
+        params["with_genres"] = ("," if genres_all else "|").join(map(str, genre_ids))
+    if excluded_genre_ids:
+        params["without_genres"] = ",".join(map(str, excluded_genre_ids))
+
+    try:
+        results = rec.tmdb_get("/discover/movie", **params).get("results", [])
+    except Exception as err:
+        logger.exception("TMDB now-showing lookup failed")
+        raise HTTPException(502, "Vizyondaki filmler TMDB'den alınamadı. Lütfen tekrar dene.") from err
+
+    country = rec.country_name(region, tr=True)
+    picks = []
+    for movie in results:
+        release_date = str(movie.get("release_date") or "")
+        try:
+            year = int(release_date[:4])
+        except ValueError:
+            continue
+        title = str(movie.get("title") or movie.get("original_title") or "").strip()
+        if not title:
+            continue
+        overview = str(movie.get("overview") or "")
+        genres_for_movie = [
+            rec._genre_label(name, "Turkish")
+            for name, genre_id in NOW_SHOWING_GENRE_IDS.items()
+            if genre_id in (movie.get("genre_ids") or [])
+        ]
+        poster_path = movie.get("poster_path")
+        picks.append({
+            "id": f"movie-{movie['id']}",
+            "tmdb_id": movie["id"],
+            "title": title,
+            "year": year,
+            "rating": float(movie.get("vote_average") or 0),
+            "runtime": 0,
+            "genres": genres_for_movie,
+            "countries": [country],
+            "cert": "",
+            "director": "",
+            "cast": [],
+            "imdb_id": "",
+            "imdb_rating": None,
+            "why": f"{country} sinemalarında şu anda vizyonda.",
+            "synopsis": overview,
+            "overview": overview,
+            "poster_slot": len(picks) % 3 + 1,
+            "poster": f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else None,
+            "source": "web",
+        })
+    return {"picks": picks}
+
+
+@app.post("/api/chat-title")
+def chat_title(body: ChatTitleIn):
+    text = body.text.strip()
+    if not text:
+        raise HTTPException(400, "Chat message cannot be empty")
+    model = rec.pick_model(body.model)
+    if not model:
+        raise HTTPException(503, "Sohbet başlığı oluşturmak için yerel dil modeli bulunamadı.")
+    prompt = (
+        "Kullanıcının ilk sohbet mesajına dayanarak kısa, anlaşılır ve doğal bir Türkçe "
+        "sohbet başlığı yaz. En fazla 7 kelime kullan. Yalnızca başlığı döndür; açıklama, "
+        "tırnak veya numara ekleme. Film/kişi adlarını koru.\n\n"
+        f"İlk mesaj: {text[:1000]}"
+    )
+    try:
+        response = ollama.chat(
+            model=model,
+            messages=[{"role": "user", "content": prompt}],
+            options={"temperature": 0.2, "num_predict": 40},
+            keep_alive=KEEP_ALIVE,
+        )
+        title = " ".join(response["message"]["content"].strip().strip('"“”').split())
+        if not title:
+            raise ValueError("The chat title model returned an empty title")
+        return {"title": title[:80]}
+    except Exception as err:
+        logger.exception("Turkish chat title generation failed")
+        raise HTTPException(502, "Türkçe sohbet başlığı oluşturulamadı.") from err
 
 
 @app.get("/api/people")

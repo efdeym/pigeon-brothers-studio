@@ -151,3 +151,8 @@ export interface ChatSaveBody {
 export interface ChatRenameBody {
   title: string;
 }
+
+export interface ChatTitleBody {
+  text: string;
+  model?: string;
+}
