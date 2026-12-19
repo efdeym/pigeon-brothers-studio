@@ -22,7 +22,7 @@ import {
 } from "./api";
 import { ASSETS } from "./config/assets";
 import { useCinemaAudio } from "./hooks/useCinemaAudio";
-import type { Base, ChatSummary, Chip, Facets, Filters, Health, ProductionCompany, RecommendResponse, Title, WatchProvider } from "./types";
+import type { Base, ChatSummary, Chip, Facets, Filters, Health, RecommendResponse, Title, WatchProvider } from "./types";
 import AIPanel from "./components/AIPanel";
 import ControlBar from "./components/ControlBar";
 import Curtains from "./components/Curtains";
@@ -162,10 +162,6 @@ function describeFilters(f: Filters, tr: boolean): string {
     const names = f.watch_providers.map((id) => f.provider_names?.[String(id)] ?? String(id));
     parts.push(`${tr ? "platform" : "platform"}: ${names.join("/")}`);
   }
-  if (f.companies?.length) {
-    const names = f.companies.map((id) => f.company_names?.[String(id)] ?? String(id));
-    parts.push(`${tr ? "stüdyo" : "studio"}: ${names.join("/")}`);
-  }
   if (f.arthouse) {
     const relaxed = new Set(f.arthouse_relaxed ?? []);
     const relaxLabels = [
@@ -236,6 +232,17 @@ function Bubble({ who, children }: { who: "bot" | "user"; children: React.ReactN
 }
 const SESSION_KEY = "pigeon-brothers-session-v1";
 
+function stripLegacyStudioFilter(value: object): Record<string, unknown> {
+  const cleaned = Object.fromEntries(
+    Object.entries(value).filter(([key]) => key !== "companies" && key !== "company_names"),
+  );
+  const nestedFilters = cleaned.filters;
+  if (nestedFilters && typeof nestedFilters === "object" && !Array.isArray(nestedFilters)) {
+    cleaned.filters = stripLegacyStudioFilter(nestedFilters);
+  }
+  return cleaned;
+}
+
 type SessionData = {
   version: 1;
   chatId?: string;
@@ -278,6 +285,13 @@ function loadSession(): SessionData | null {
       return null;
     }
 
+    data.filters = stripLegacyStudioFilter(data.filters) as Filters;
+    data.chatState = stripLegacyStudioFilter(data.chatState);
+    if (data.lastRun) {
+      data.lastRun.soft = stripLegacyStudioFilter(data.lastRun.soft) as Filters;
+      data.lastRun.locked = stripLegacyStudioFilter(data.lastRun.locked) as Filters;
+      data.lastRun.base = stripLegacyStudioFilter(data.lastRun.base) as Base;
+    }
     return data;
   } catch {
     return null;
@@ -428,20 +442,6 @@ const setProviderSelection = (providers: WatchProvider[]) => {
   syncFilters(next);
 };
 
-const setCompanySelection = (companies: ProductionCompany[]) => {
-  const next = { ...filters };
-  if (companies.length) {
-    next.companies = companies.map((company) => company.id);
-    next.company_names = Object.fromEntries(
-      companies.map((company) => [company.id, company.name]),
-    );
-  } else {
-    delete next.companies;
-    delete next.company_names;
-  }
-  syncFilters(next);
-};
-
 const toggleFilterSection = (section: string) => {
   setFilterSections((previous) => ({ ...previous, [section]: !previous[section] }));
 };
@@ -510,12 +510,6 @@ const setYears = (a?: number, b?: number) => {
           choices.push({
             id: "relax:platform",
             label: tr("Remove platform filter", "Platform filtresini kaldır"),
-          });
-        }
-        if (filters.companies?.length) {
-          choices.push({
-            id: "relax:studio",
-            label: tr("Remove studio filter", "Stüdyo filtresini kaldır"),
           });
         }
       }
@@ -658,10 +652,10 @@ const setYears = (a?: number, b?: number) => {
             );
         noMatchMessages.push(arthouseMessage);
       }
-      if (effectiveFilters.watch_providers?.length || effectiveFilters.companies?.length) {
+      if (effectiveFilters.watch_providers?.length) {
         noMatchMessages.push(tr(
-          "No films match the selected platform/studio and the other filters. Which filter would you like to loosen?",
-          "Seçili platform/stüdyo ve diğer filtrelerle eşleşen film bulamadım. Hangi filtreyi gevşetmek istersin?",
+          "No films match the selected platform and the other filters. Which filter would you like to loosen?",
+          "Seçili platform ve diğer filtrelerle eşleşen film bulamadım. Hangi filtreyi gevşetmek istersin?",
         ));
       }
       if (!noMatchMessages.length) {
@@ -1077,8 +1071,6 @@ const setYears = (a?: number, b?: number) => {
         }
       } else if (c.id === "relax:platform") {
         delete nextFilters.watch_providers;
-      } else if (c.id === "relax:studio") {
-        delete nextFilters.companies;
       } else if (c.id.startsWith("relax:arthouse:")) {
         const option = c.id.slice("relax:arthouse:".length);
         nextFilters.arthouse_relaxed = [
@@ -1116,6 +1108,13 @@ const setYears = (a?: number, b?: number) => {
       !["idle", "interview", "refine"].includes(data.stage)
     ) {
       throw new Error("Invalid saved chat");
+    }
+    data.filters = stripLegacyStudioFilter(data.filters) as Filters;
+    data.chatState = stripLegacyStudioFilter(data.chatState);
+    if (data.lastRun) {
+      data.lastRun.soft = stripLegacyStudioFilter(data.lastRun.soft) as Filters;
+      data.lastRun.locked = stripLegacyStudioFilter(data.lastRun.locked) as Filters;
+      data.lastRun.base = stripLegacyStudioFilter(data.lastRun.base) as Base;
     }
 
     queuedSnapshots.current.set(
@@ -1627,7 +1626,6 @@ onDelete={(id) => void handleDeleteChat(id)}
             setWeb={setWeb}
             setFilter={setFilter}
             setProviderSelection={setProviderSelection}
-            setCompanySelection={setCompanySelection}
             setYears={setYears}
             lang={lang}
             openSections={filterSections}
@@ -1652,8 +1650,8 @@ onDelete={(id) => void handleDeleteChat(id)}
       />
       {nowShowingOpen && (
         <NowShowingModal
-          countries={facets?.countries ?? []}
           filters={filters}
+          lang={lang}
           saved={saved}
           onWatch={(title) => void toggleWatch(title)}
           onClose={() => setNowShowingOpen(false)}

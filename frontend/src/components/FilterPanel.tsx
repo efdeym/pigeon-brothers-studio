@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { ChevronDown, X } from "lucide-react";
-import { getWatchProviders, searchCompanies } from "../api";
+import { getWatchProviders } from "../api";
 import { FALLBACK_COUNTRIES } from "../data/countries";
 import { countryOptions, normalizeSearch } from "../data/countryOptions";
-import type { Facets, Filters, ProductionCompany, WatchProvider } from "../types";
+import type { Facets, Filters, WatchProvider } from "../types";
 import YearStrip from "./YearStrip";
 
 interface Props {
@@ -22,7 +22,6 @@ interface Props {
   onToggleSection: (section: string) => void;
   setFilter: <K extends keyof Filters>(key: K, value: Filters[K] | undefined) => void;
   setProviderSelection: (providers: WatchProvider[]) => void;
-  setCompanySelection: (companies: ProductionCompany[]) => void;
   setYears: (from?: number, to?: number) => void;
   clear: () => void;
   onQuickPick: () => void;
@@ -35,7 +34,6 @@ type SectionId =
   | "avoid"
   | "countries"
   | "platform"
-  | "studio"
   | "age"
   | "runtime"
   | "rating"
@@ -47,12 +45,6 @@ interface Chip {
   remove: () => void;
 }
 
-interface CompanySearchState {
-  query: string;
-  results: ProductionCompany[];
-  error?: string;
-}
-
 interface ProviderSearchState {
   region: string;
   results: WatchProvider[];
@@ -60,11 +52,12 @@ interface ProviderSearchState {
 }
 
 const THIS_YEAR = new Date().getFullYear();
-const sel = "mt-1 w-full rounded-sm border border-gold/40 bg-black px-3 py-2 text-base text-gold focus:border-amber focus:outline-none";
 const checkbox = "h-4 w-4 accent-amber [color-scheme:dark]";
 const searchInput = "mt-1 w-full rounded-sm border border-gold/70 bg-[#292929] px-3 py-2 text-sm text-cream placeholder:text-cream/45 focus:border-amber focus:outline-none";
 const optionClass = (selected: boolean) =>
   `flex items-center gap-2 rounded-sm border px-2 py-1 ${selected ? "border-[#E8C547] bg-[#D4AF37]/10" : "border-transparent"}`;
+const choiceClass = (selected: boolean) =>
+  `w-full rounded-sm border px-2 py-1 text-left ${selected ? "border-[#E8C547] bg-[#D4AF37]/10" : "border-transparent hover:border-gold/40"}`;
 
 const WEB_TEXT: Record<string, string> = {
   no_key: "No TMDB key in the backend, so internet search can't run. Copy keys.bat.example to keys.bat, add your key, and start with run_backend.bat.",
@@ -105,7 +98,6 @@ function AccordionSection({
 
 export default function FilterPanel(p: Props) {
   const { filters: f, facets } = p;
-  const num = (value: string) => (value ? Number(value) : undefined);
   const countries = countryOptions(facets?.countries ?? FALLBACK_COUNTRIES);
   const countryNames = new Map(countries.map((country) => [country.code, country.name]));
   const selectedGenres = f.genres ?? [];
@@ -113,30 +105,19 @@ export default function FilterPanel(p: Props) {
   const selectedCountries = [...new Set([...(f.countries ?? []), ...(f.country ? [f.country] : [])])];
   const selectedProviders = f.watch_providers ?? [];
   const hasSelectedProviders = selectedProviders.length > 0;
-  const selectedCompanies = f.companies ?? [];
   const watchRegion = f.country ?? f.countries?.[0] ?? "TR";
   const genreChoices = Array.from(new Set([...(facets?.genres ?? []), ...selectedGenres]));
   const [genreSearch, setGenreSearch] = useState("");
   const [avoidSearch, setAvoidSearch] = useState("");
   const [countrySearch, setCountrySearch] = useState("");
   const [providerSearch, setProviderSearch] = useState("");
-  const [studioSearch, setStudioSearch] = useState("");
   const [providerState, setProviderState] = useState<ProviderSearchState | null>(null);
   const [providerCatalog, setProviderCatalog] = useState<WatchProvider[]>([]);
-  const [studioCatalog, setStudioCatalog] = useState<ProductionCompany[]>([]);
-  const [studioState, setStudioState] = useState<CompanySearchState | null>(null);
   const providerOptions = providerState?.region === watchRegion ? providerState.results : [];
   const providerError = providerState?.region === watchRegion ? providerState.error ?? "" : "";
   const providerLoading = Boolean(
     p.openSections.platform && providerState?.region !== watchRegion && !providerError,
   );
-  const studioQuery = studioSearch.trim();
-  const studioOptions = studioState?.query === studioQuery ? studioState.results : [];
-  const studioError = studioState?.query === studioQuery ? studioState.error ?? "" : "";
-  const studioLoading = Boolean(
-    p.openSections.studio && studioQuery.length >= 2 && studioState?.query !== studioQuery,
-  );
-
   useEffect(() => {
     if (!p.openSections.platform && !hasSelectedProviders) return;
     let active = true;
@@ -164,37 +145,6 @@ export default function FilterPanel(p: Props) {
     };
   }, [watchRegion, p.openSections.platform, hasSelectedProviders]);
 
-  useEffect(() => {
-    const query = studioQuery;
-    if (!p.openSections.studio || query.length < 2) return;
-    let active = true;
-    const timer = window.setTimeout(() => {
-      searchCompanies(query)
-        .then((companies) => {
-          if (!active) return;
-          setStudioState({ query, results: companies });
-          setStudioCatalog((previous) => {
-            const byId = new Map(previous.map((company) => [company.id, company]));
-            companies.forEach((company) => byId.set(company.id, company));
-            return [...byId.values()];
-          });
-        })
-        .catch((error: unknown) => {
-          if (active) {
-            setStudioState({
-              query,
-              results: [],
-              error: error instanceof Error ? error.message : String(error),
-            });
-          }
-        });
-    }, 300);
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
-  }, [studioQuery, p.openSections.studio]);
-
   const visibleGenres = genreChoices.filter((genre) =>
     normalizeSearch(genre).includes(normalizeSearch(genreSearch)),
   );
@@ -207,20 +157,12 @@ export default function FilterPanel(p: Props) {
   const visibleProviders = providerOptions.filter((provider) =>
     normalizeSearch(provider.provider_name).includes(normalizeSearch(providerSearch)),
   );
-  const visibleStudios = [...new Map(
-    [...studioCatalog.filter((company) => selectedCompanies.includes(company.id)), ...studioOptions]
-      .map((company) => [company.id, company]),
-  ).values()];
   const selectedProviderNames = new Map(
     [
       ...Object.entries(f.provider_names ?? {}).map(([id, name]) => [Number(id), name] as const),
       ...providerCatalog.map((provider) => [provider.provider_id, provider.provider_name] as const),
     ],
   );
-  const selectedCompanyNames = new Map([
-    ...Object.entries(f.company_names ?? {}).map(([id, name]) => [Number(id), name] as const),
-    ...studioCatalog.map((company) => [company.id, company.name] as const),
-  ]);
   const chips: Chip[] = [];
   const addStringChips = (
     key: "genres" | "exclude_genres" | "mood_genres" | "exclude_countries" | "exclude_persons" | "directors" | "persons" | "required_themes" | "exclude_themes" | "exclude_collections" | "exclude_people",
@@ -233,21 +175,12 @@ export default function FilterPanel(p: Props) {
       remove: () => p.setFilter(key, (f[key] ?? []).filter((item) => item !== value)),
     }));
   };
-  const addNumberChips = (key: "watch_providers" | "companies", prefix: string, values: number[]) => {
+  const addNumberChips = (values: number[]) => {
     values.forEach((value) => {
-      const label = key === "watch_providers"
-        ? selectedProviderNames.get(value) ?? `#${value}`
-        : selectedCompanyNames.get(value) ?? `#${value}`;
       chips.push({
-        id: `${key}:${value}`,
-        label: `${prefix}: ${label}`,
-        remove: () => {
-          if (key === "watch_providers") {
-            p.setProviderSelection(providerOptionsFor(selectedProviders.filter((item) => item !== value)));
-          } else {
-            p.setCompanySelection(companyOptionsFor(selectedCompanies.filter((item) => item !== value)));
-          }
-        },
+        id: `watch_providers:${value}`,
+        label: `Platform: ${selectedProviderNames.get(value) ?? `#${value}`}`,
+        remove: () => p.setProviderSelection(providerOptionsFor(selectedProviders.filter((item) => item !== value))),
       });
     });
   };
@@ -261,8 +194,7 @@ export default function FilterPanel(p: Props) {
       remove: () => p.setFilter("countries", undefined),
     });
   }
-  addNumberChips("watch_providers", "Platform", selectedProviders);
-  addNumberChips("companies", "Studio", selectedCompanies);
+  addNumberChips(selectedProviders);
   addStringChips("exclude_countries", "Exclude country", f.exclude_countries);
   addStringChips("persons", "Cast", f.persons);
   addStringChips("directors", "Director", f.directors);
@@ -316,11 +248,6 @@ export default function FilterPanel(p: Props) {
     display_priority: 0,
     logo_path: null,
   }));
-  const companyOptionsFor = (ids: number[]) => ids.map((id) => ({
-    id,
-    name: selectedCompanyNames.get(id) ?? `#${id}`,
-    logo_path: null,
-  }));
   const providerOption = (provider: WatchProvider) => (
     <label key={provider.provider_id} className={optionClass(selectedProviders.includes(provider.provider_id))}>
       <input
@@ -337,21 +264,6 @@ export default function FilterPanel(p: Props) {
       {provider.provider_name}
     </label>
   );
-  const companyOption = (company: ProductionCompany) => (
-    <label key={company.id} className={optionClass(selectedCompanies.includes(company.id))}>
-      <input
-        type="checkbox"
-        className={checkbox}
-        checked={selectedCompanies.includes(company.id)}
-        onChange={(event) => p.setCompanySelection(
-          companyOptionsFor(toggleValue(selectedCompanies, company.id, event.target.checked))
-            .map((selected) => selected.id === company.id ? company : selected),
-        )}
-      />
-      {company.name}
-    </label>
-  );
-
   return (
     <aside className="min-w-0 space-y-3 rounded-sm border-2 border-gold/60 bg-black/50 p-3 text-base text-cream/90 lg:sticky lg:top-16 lg:h-[calc(100vh-5rem)] lg:max-h-[calc(100vh-5rem)] lg:self-start lg:overflow-y-auto">
       <h2 className="font-display text-xl text-gold">
@@ -382,7 +294,7 @@ export default function FilterPanel(p: Props) {
         </div>
       )}
 
-      <AccordionSection id="period" title="Dönem" count={Number(f.min_year !== undefined || f.max_year !== undefined)} {...section("period")}>
+      <AccordionSection id="period" title="Era" count={Number(f.min_year !== undefined || f.max_year !== undefined)} {...section("period")}>
         <YearStrip
           from={f.min_year}
           to={f.max_year}
@@ -479,54 +391,78 @@ export default function FilterPanel(p: Props) {
         {platformSelected && <p className="mt-1 text-xs text-amber">{platformWarning}</p>}
       </AccordionSection>
 
-      <AccordionSection id="studio" title="Stüdyo" count={selectedCompanies.length} {...section("studio")}>
-        <input aria-label="Search studios" value={studioSearch} onChange={(event) => setStudioSearch(event.target.value)} placeholder="Search TMDB studios (e.g. Disney, Pixar)..." className={searchInput} />
-        <div className="mt-1 max-h-40 overflow-y-auto rounded-sm border border-gold/40 bg-black px-2 py-2">
-          {studioLoading && <p className="py-2 text-xs text-cream/60">Searching studios...</p>}
-          {studioError && <p role="alert" className="py-2 text-xs text-amber">{studioError}</p>}
-          {!studioLoading && !studioError && visibleStudios.map(companyOption)}
-          {!studioLoading && !studioError && studioSearch.trim().length >= 2 && studioOptions.length === 0 && (
-            <p className="py-2 text-xs text-cream/60">No studios found.</p>
-          )}
-          {studioSearch.trim().length < 2 && selectedCompanies.length === 0 && (
-            <p className="py-2 text-xs text-cream/60">Search TMDB for a studio or production company.</p>
-          )}
-        </div>
-      </AccordionSection>
-
       <AccordionSection id="age" title="Age rating" count={Number(Boolean(f.max_cert))} {...section("age")}>
-        <select className={sel} value={f.max_cert ?? ""} onChange={(event) => p.setFilter("max_cert", event.target.value || undefined)}>
-          <option value="">Any</option>
-          <option value="PG">Family (G, PG)</option>
-          <option value="PG-13">Up to PG-13</option>
-          <option value="R">Up to R</option>
-        </select>
+        <div className="mt-1 space-y-0.5">
+          {[
+            ["", "Any"],
+            ["PG", "Family (G, PG)"],
+            ["PG-13", "Up to PG-13"],
+            ["R", "Up to R"],
+          ].map(([value, label]) => (
+            <button
+              key={value || "any"}
+              type="button"
+              aria-pressed={(f.max_cert ?? "") === value}
+              className={choiceClass((f.max_cert ?? "") === value)}
+              onClick={() => p.setFilter("max_cert", value ? (f.max_cert === value ? undefined : value) : undefined)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
         {f.max_cert && !p.hasCerts && (
           <span className="mt-1 block text-xs text-amber">Age ratings are not downloaded yet: run fetch_extras.py.</span>
         )}
       </AccordionSection>
 
       <AccordionSection id="runtime" title="Length" count={Number(f.max_runtime !== undefined)} {...section("runtime")}>
-        <select className={sel} value={f.max_runtime ?? ""} onChange={(event) => p.setFilter("max_runtime", num(event.target.value))}>
-          <option value="">Any length</option>
-          <option value="90">Up to 90 min</option>
-          <option value="99">Under 100 min</option>
-          <option value="120">Up to 2 h</option>
-          <option value="150">Up to 2.5 h</option>
+        <div className="mt-1 space-y-0.5">
+          {[["", "Any length"], ["90", "Up to 90 min"], ["99", "Under 100 min"], ["120", "Up to 2 h"], ["150", "Up to 2.5 h"]].map(([value, label]) => {
+            const runtime = value ? Number(value) : undefined;
+            const selected = f.max_runtime === runtime;
+            return (
+              <button
+                key={value || "any"}
+                type="button"
+                aria-pressed={selected}
+                className={choiceClass(selected)}
+                onClick={() => p.setFilter("max_runtime", runtime === undefined || selected ? undefined : runtime)}
+              >
+                {label}
+              </button>
+            );
+          })}
           {f.max_runtime !== undefined && ![90, 99, 120, 150].includes(f.max_runtime) && (
-            <option value={f.max_runtime}>Up to {f.max_runtime} min</option>
+            <button type="button" aria-pressed="true" className={choiceClass(true)} onClick={() => p.setFilter("max_runtime", undefined)}>
+              Up to {f.max_runtime} min
+            </button>
           )}
-        </select>
+        </div>
       </AccordionSection>
 
       <AccordionSection id="rating" title="Minimum TMDB rating" count={Number(f.min_rating !== undefined)} {...section("rating")}>
-        <select className={sel} value={f.min_rating ?? ""} onChange={(event) => p.setFilter("min_rating", num(event.target.value))}>
-          <option value="">Any</option>
-          <option value="6">6+</option>
-          <option value="7">7+</option>
-          <option value="8">8+</option>
-          {f.min_rating !== undefined && ![6, 7, 8].includes(f.min_rating) && <option value={f.min_rating}>{f.min_rating}+</option>}
-        </select>
+        <div className="mt-1 space-y-0.5">
+          {[["", "Any"], ["6", "6+"], ["7", "7+"], ["8", "8+"]].map(([value, label]) => {
+            const rating = value ? Number(value) : undefined;
+            const selected = f.min_rating === rating;
+            return (
+              <button
+                key={value || "any"}
+                type="button"
+                aria-pressed={selected}
+                className={choiceClass(selected)}
+                onClick={() => p.setFilter("min_rating", rating === undefined || selected ? undefined : rating)}
+              >
+                {label}
+              </button>
+            );
+          })}
+          {f.min_rating !== undefined && ![6, 7, 8].includes(f.min_rating) && (
+            <button type="button" aria-pressed="true" className={choiceClass(true)} onClick={() => p.setFilter("min_rating", undefined)}>
+              {f.min_rating}+
+            </button>
+          )}
+        </div>
       </AccordionSection>
 
       <AccordionSection id="internet" title="Internet search" count={Number(p.web)} {...section("internet")}>

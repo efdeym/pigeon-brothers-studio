@@ -90,7 +90,7 @@ class TestFilmAPI(unittest.TestCase):
             "English",
         )
 
-    def test_now_showing_uses_region_and_selected_genre_filters(self):
+    def test_now_showing_is_fixed_to_turkey_and_applies_selected_filters(self):
         from unittest.mock import patch
 
         movie = {
@@ -108,20 +108,30 @@ class TestFilmAPI(unittest.TestCase):
             response = self.client.get(
                 "/api/now-showing",
                 params=[
-                    ("region", "TR"),
                     ("genres", "Comedy"),
                     ("genres", "Drama"),
                     ("exclude_genres", "Horror"),
+                    ("countries", "JP"),
+                    ("watch_providers", "8"),
+                    ("min_rating", "7"),
+                    ("max_runtime", "120"),
+                    ("max_cert", "PG-13"),
+                    ("lang", "Turkish"),
                 ],
             )
             response_all = self.client.get(
                 "/api/now-showing",
                 params=[
-                    ("region", "TR"),
+                    ("region", "US"),
                     ("genres", "Comedy"),
                     ("genres", "Drama"),
                     ("genres_all", "true"),
+                    ("lang", "Turkish"),
                 ],
+            )
+            response_en = self.client.get(
+                "/api/now-showing",
+                params={"lang": "English"},
             )
 
         self.assertEqual(response.status_code, 200)
@@ -132,10 +142,33 @@ class TestFilmAPI(unittest.TestCase):
         self.assertEqual(kwargs["without_genres"], "27")
         self.assertEqual(kwargs["with_release_type"], "2|3")
         self.assertEqual(kwargs["language"], "tr-TR")
+        self.assertEqual(kwargs["with_origin_country"], "JP")
+        self.assertEqual(kwargs["watch_region"], "TR")
+        self.assertEqual(kwargs["with_watch_providers"], "8")
+        self.assertEqual(kwargs["vote_average.gte"], 7)
+        self.assertEqual(kwargs["with_runtime.lte"], 120)
+        self.assertEqual(kwargs["certification.lte"], "PG-13")
+        self.assertEqual(kwargs["certification_country"], "US")
         self.assertEqual(response.json()["picks"][0]["countries"], ["Türkiye"])
         self.assertEqual(response.json()["picks"][0]["synopsis"], "Türkçe özet.")
         self.assertEqual(response_all.status_code, 200)
+        self.assertEqual(tmdb_get.call_args_list[1].kwargs["region"], "TR")
         self.assertEqual(tmdb_get.call_args_list[1].kwargs["with_genres"], "35,18")
+        self.assertEqual(response_en.status_code, 200)
+        self.assertEqual(tmdb_get.call_args_list[2].kwargs["language"], "en-US")
+        self.assertEqual(response_en.json()["picks"][0]["why"], "Currently in cinemas in Turkey.")
+
+    def test_now_showing_skips_tmdb_when_era_cannot_intersect_release_window(self):
+        from unittest.mock import patch
+
+        with patch("main.rec.web_status", return_value="ok"), patch(
+            "main.rec.tmdb_get"
+        ) as tmdb_get:
+            response = self.client.get("/api/now-showing", params={"max_year": "2020"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"picks": []})
+        tmdb_get.assert_not_called()
 
     def test_auto_generated_chat_title_updates_until_manually_renamed(self):
         db.save_chat("title-test", "Old first-message title", {"items": []})

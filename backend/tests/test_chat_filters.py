@@ -405,7 +405,6 @@ class ChatFilterTests(unittest.TestCase):
             "max_runtime": 120,
             "min_year": 2000,
             "watch_providers": [8],
-            "companies": [2],
         }
 
         acknowledgement = chat.describe(filters, {}, True)
@@ -417,7 +416,6 @@ class ChatFilterTests(unittest.TestCase):
         self.assertIn("en fazla 120 dk", acknowledgement)
         self.assertIn("2000 ve sonrası", acknowledgement)
         self.assertIn("platform kimlikleri: 8", acknowledgement)
-        self.assertIn("stüdyo kimlikleri: 2", acknowledgement)
 
     def test_unmatched_movie_request_is_ignored_and_explained(self):
         with patch.object(chat.rec, "facets", return_value={"genres": GENRES}), patch.object(

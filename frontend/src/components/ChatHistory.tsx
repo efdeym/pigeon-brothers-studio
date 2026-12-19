@@ -83,7 +83,9 @@ export default function ChatHistory({ chats, activeId, disabled, loading, error,
             className="w-full max-w-md rounded-sm border-2 border-gold bg-cinema p-5 text-cream shadow-[0_0_40px_rgba(212,175,55,0.2)]"
           >
             <h2 id="chat-dialog-title" className="font-display text-lg text-gold">
-              {dialog.kind === "delete" ? "Bu sohbet silinsin mi?" : "Sohbet başlığını düzenle"}
+              {dialog.kind === "delete"
+                ? tr("Delete this chat?", "Bu sohbet silinsin mi?")
+                : tr("Rename chat", "Sohbet başlığını düzenle")}
             </h2>
             {dialog.kind === "delete" ? (
               <p className="mt-2 break-words text-sm text-cream/75">{dialog.title}</p>
@@ -104,7 +106,7 @@ export default function ChatHistory({ chats, activeId, disabled, loading, error,
             )}
             <div className="mt-5 flex justify-end gap-2">
               <button onClick={() => setDialog(null)} className="rounded-sm border border-gold/60 px-4 py-2 text-sm text-gold hover:bg-gold/10">
-                Vazgeç
+                {tr("Cancel", "Vazgeç")}
               </button>
               <button
                 onClick={() => {
@@ -114,7 +116,9 @@ export default function ChatHistory({ chats, activeId, disabled, loading, error,
                 }}
                 className={`rounded-sm px-4 py-2 text-sm font-bold ${dialog.kind === "delete" ? "bg-red-700 text-white hover:bg-red-600" : "bg-gold text-black hover:bg-amber"}`}
               >
-                {dialog.kind === "delete" ? "Sil" : "Kaydet"}
+                {dialog.kind === "delete"
+                  ? tr("Delete", "Sil")
+                  : tr("Save", "Kaydet")}
               </button>
             </div>
           </div>

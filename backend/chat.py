@@ -1544,9 +1544,6 @@ def describe(new: dict, old: dict, tr: bool, unsupported=None, rating_source=Non
     if ch("watch_providers"):
         ids = ", ".join(str(provider_id) for provider_id in new["watch_providers"])
         parts.append(("platform kimlikleri: " if tr else "platform IDs: ") + ids)
-    if ch("companies"):
-        ids = ", ".join(str(company_id) for company_id in new["companies"])
-        parts.append(("stüdyo kimlikleri: " if tr else "studio IDs: ") + ids)
     return (GOT_IT[1 if tr else 0] + ", ".join(parts) + ".") if parts else ""
 
 

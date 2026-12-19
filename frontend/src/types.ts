@@ -75,8 +75,6 @@ export interface Filters {
   max_cert?: string;
   watch_providers?: number[];
   provider_names?: Record<string, string>;
-  companies?: number[];
-  company_names?: Record<string, string>;
   providers?: string[];
 }
 
@@ -136,12 +134,6 @@ export interface WatchProvider {
   provider_id: number;
   provider_name: string;
   display_priority: number;
-  logo_path: string | null;
-}
-
-export interface ProductionCompany {
-  id: number;
-  name: string;
   logo_path: string | null;
 }
 

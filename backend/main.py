@@ -83,7 +83,6 @@ class Filters(BaseModel):
     person_role: str | None = None
     max_cert: str | None = None
     watch_providers: list[int] = []
-    companies: list[int] = []
 
 
 def active(f: Filters) -> dict:
@@ -246,31 +245,26 @@ def watch_providers(region: str = Query(default="TR", min_length=2, max_length=2
         raise HTTPException(502, "TMDB platform listesi alınamadı. Lütfen tekrar dene.") from err
 
 
-@app.get("/api/companies")
-def companies(q: str = Query(min_length=2, max_length=100)):
-    if rec.web_status() != "ok":
-        raise HTTPException(503, "TMDB stüdyo araması şu anda kullanılamıyor.")
-    try:
-        results = rec.tmdb_get("/search/company", query=q.strip()).get("results", [])
-        return [
-            {"id": company["id"], "name": company["name"], "logo_path": company.get("logo_path")}
-            for company in results[:20]
-            if company.get("id") and company.get("name")
-        ]
-    except Exception as err:
-        logger.exception("TMDB production-company search failed")
-        raise HTTPException(502, "TMDB stüdyo araması başarısız oldu.") from err
-
-
 @app.get("/api/now-showing")
 def now_showing(
-    region: str = Query(..., min_length=2, max_length=2),
     genres: list[str] = Query(default=[]),
     genres_all: bool = False,
     exclude_genres: list[str] = Query(default=[]),
+    countries: list[str] = Query(default=[]),
+    exclude_countries: list[str] = Query(default=[]),
+    watch_providers: list[int] = Query(default=[]),
+    min_rating: float | None = Query(default=None, ge=0, le=10),
+    max_runtime: int | None = Query(default=None, gt=0),
+    min_year: int | None = Query(default=None, ge=1870, le=3000),
+    max_year: int | None = Query(default=None, ge=1870, le=3000),
+    max_cert: str | None = Query(default=None, pattern=r"^(PG|PG-13|R)$"),
+    lang: str = Query(default="English", pattern=r"^(English|Turkish)$"),
 ):
-    region = region.upper()
-    if not region.isascii() or not region.isalpha():
+    region = "TR"
+    selected_countries = [code.upper() for code in countries]
+    excluded_countries = [code.upper() for code in exclude_countries]
+    if any(not code.isascii() or len(code) != 2 or not code.isalpha()
+           for code in selected_countries + excluded_countries):
         raise HTTPException(400, "Invalid country code")
     if rec.web_status() != "ok":
         raise HTTPException(503, "TMDB bağlantısı vizyondaki filmleri yüklemek için hazır değil.")
@@ -286,11 +280,19 @@ def now_showing(
         if rec.norm_text(genre) in NOW_SHOWING_GENRE_IDS
     ]
     today = datetime.date.today()
+    release_start = today - datetime.timedelta(days=60)
+    release_end = today
+    if min_year is not None:
+        release_start = max(release_start, datetime.date(min_year, 1, 1))
+    if max_year is not None:
+        release_end = min(release_end, datetime.date(max_year, 12, 31))
+    if release_start > release_end:
+        return {"picks": []}
     params = {
-        "language": "tr-TR",
+        "language": "tr-TR" if lang == "Turkish" else "en-US",
         "region": region,
-        "primary_release_date.gte": (today - datetime.timedelta(days=60)).isoformat(),
-        "primary_release_date.lte": today.isoformat(),
+        "primary_release_date.gte": release_start.isoformat(),
+        "primary_release_date.lte": release_end.isoformat(),
         "with_release_type": "2|3",
         "sort_by": "popularity.desc",
         "page": 1,
@@ -299,6 +301,23 @@ def now_showing(
         params["with_genres"] = ("," if genres_all else "|").join(map(str, genre_ids))
     if excluded_genre_ids:
         params["without_genres"] = ",".join(map(str, excluded_genre_ids))
+    if selected_countries:
+        params["with_origin_country"] = "|".join(selected_countries)
+    if excluded_countries:
+        params["without_origin_country"] = "|".join(excluded_countries)
+    if watch_providers:
+        params.update({
+            "watch_region": region,
+            "with_watch_providers": "|".join(map(str, watch_providers)),
+            "with_watch_monetization_types": "flatrate",
+        })
+    if min_rating is not None:
+        params["vote_average.gte"] = min_rating
+    if max_runtime is not None:
+        params["with_runtime.lte"] = max_runtime
+    if max_cert:
+        params["certification_country"] = "US"
+        params["certification.lte"] = max_cert
 
     try:
         results = rec.tmdb_get("/discover/movie", **params).get("results", [])
@@ -306,7 +325,7 @@ def now_showing(
         logger.exception("TMDB now-showing lookup failed")
         raise HTTPException(502, "Vizyondaki filmler TMDB'den alınamadı. Lütfen tekrar dene.") from err
 
-    country = rec.country_name(region, tr=True)
+    country = rec.country_name(region, tr=lang == "Turkish")
     picks = []
     for movie in results:
         release_date = str(movie.get("release_date") or "")
@@ -319,7 +338,7 @@ def now_showing(
             continue
         overview = str(movie.get("overview") or "")
         genres_for_movie = [
-            rec._genre_label(name, "Turkish")
+            rec._genre_label(name, lang)
             for name, genre_id in NOW_SHOWING_GENRE_IDS.items()
             if genre_id in (movie.get("genre_ids") or [])
         ]
@@ -338,7 +357,11 @@ def now_showing(
             "cast": [],
             "imdb_id": "",
             "imdb_rating": None,
-            "why": f"{country} sinemalarında şu anda vizyonda.",
+            "why": (
+                f"{country} sinemalarında şu anda vizyonda."
+                if lang == "Turkish"
+                else f"Currently in cinemas in {country}."
+            ),
             "synopsis": overview,
             "overview": overview,
             "poster_slot": len(picks) % 3 + 1,
@@ -547,7 +570,7 @@ def recommend(body: RecommendIn):
     soft, locked = active(body.filters), active(body.locked)
     filters = {**soft, **locked}
     target_count = body.count if body.fast_swap else max(3, body.count)
-    use_web = body.web or bool(filters.get("watch_providers") or filters.get("companies"))
+    use_web = body.web or bool(filters.get("watch_providers"))
 
     archetype, said = body.archetype, body.said
     latest_user_text = said.rsplit(" ; ", 1)[-1] if said else body.text

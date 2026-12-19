@@ -89,16 +89,6 @@ class FilterRelaxationTests(unittest.TestCase):
             "/watch/providers/movie", watch_region="TR", language="tr-TR"
         )
 
-    def test_company_proxy_uses_tmdb_company_search(self):
-        companies = [{"id": 3, "name": "Pixar", "logo_path": "/pixar.png"}]
-        with patch.object(rec, "web_status", return_value="ok"), patch.object(
-            rec, "tmdb_get", return_value={"results": companies}
-        ) as tmdb_get:
-            result = main.companies("Pixar")
-
-        self.assertEqual(companies, result)
-        tmdb_get.assert_called_once_with("/search/company", query="Pixar")
-
     def test_sufficient_candidates_do_not_relax_filters(self):
         titles = [candidate("movie-1", genres="Science Fiction"),
                   candidate("movie-2", genres="Science Fiction")]

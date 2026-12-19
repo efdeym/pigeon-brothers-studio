@@ -15,7 +15,6 @@ import type {
   EasterEggMatch,
   Filters,
   WatchProvider,
-  ProductionCompany,
 } from "./types";
 
 export const API = import.meta.env.VITE_API_URL ?? "http://127.0.0.1:8000";
@@ -82,12 +81,34 @@ export const getModels = () => call<{ models: string[]; default: string | null }
 export const getFacets = () => call<Facets>("/api/facets");
 export const getWatchProviders = (region: string) =>
   call<WatchProvider[]>(`/api/watch-providers?region=${q(region)}`);
-export const searchCompanies = (query: string) =>
-  call<ProductionCompany[]>(`/api/companies?q=${q(query)}`);
-export const getNowShowing = (params: { region: string; genres: string[]; genres_all: boolean; exclude_genres: string[] }) => {
-  const query = new URLSearchParams({ region: params.region, genres_all: String(params.genres_all) });
+export const getNowShowing = (params: {
+  genres: string[];
+  genres_all: boolean;
+  exclude_genres: string[];
+  lang: "English" | "Turkish";
+  min_rating?: number;
+  max_runtime?: number;
+  min_year?: number;
+  max_year?: number;
+  max_cert?: string;
+  countries: string[];
+  exclude_countries: string[];
+  watch_providers: number[];
+}) => {
+  const query = new URLSearchParams({
+    genres_all: String(params.genres_all),
+    lang: params.lang,
+  });
   params.genres.forEach((genre) => query.append("genres", genre));
   params.exclude_genres.forEach((genre) => query.append("exclude_genres", genre));
+  params.countries.forEach((country) => query.append("countries", country));
+  params.exclude_countries.forEach((country) => query.append("exclude_countries", country));
+  params.watch_providers.forEach((provider) => query.append("watch_providers", String(provider)));
+  if (params.min_rating !== undefined) query.set("min_rating", String(params.min_rating));
+  if (params.max_runtime !== undefined) query.set("max_runtime", String(params.max_runtime));
+  if (params.min_year !== undefined) query.set("min_year", String(params.min_year));
+  if (params.max_year !== undefined) query.set("max_year", String(params.max_year));
+  if (params.max_cert) query.set("max_cert", params.max_cert);
   return call<{ picks: Title[] }>(`/api/now-showing?${query}`);
 };
 export const generateChatTitle = (body: ChatTitleBody) =>

@@ -661,44 +661,11 @@ class SearchSourceTests(unittest.TestCase):
         self.assertEqual([8], found[0]["_matched_watch_provider_ids"])
         self.assertEqual(["Netflix"], found[0]["providers"])
 
-    def test_company_discovery_uses_or_companies_and_verifies_production_company(self):
-        movie = {
-            "id": 43,
-            "title": "Studio Film",
-            "release_date": "2022-05-01",
-            "genre_ids": [18],
-            "overview": "A sufficiently long overview for the company filter test.",
-            "vote_average": 7.4,
-            "vote_count": 250,
-            "popularity": 22.0,
-        }
-
-        def tmdb_response(path, **params):
-            if path == "/discover/movie":
-                return {"results": [movie], "total_pages": 1}
-            if path == "/movie/43":
-                return {"production_companies": [{"id": 2, "name": "Pixar"}]}
-            self.fail(f"Unexpected TMDB path: {path}")
-
-        with patch.object(rec, "TMDB_API_KEY", "fake-key"), patch.object(
-            rec, "is_online", return_value=True
-        ), patch.object(rec, "_local_tmdb_ids", return_value={43}), patch.object(
-            rec, "genre_maps", return_value=({"drama": 18}, {18: "Drama"})
-        ), patch.object(rec, "tmdb_get", side_effect=tmdb_response) as request:
-            found, note = rec.web_pool({"companies": [2, 3]}, set())
-
-        self.assertEqual("ok", note)
-        self.assertEqual(1, len(found))
-        discover = next(call for call in request.call_args_list if call.args[0] == "/discover/movie")
-        self.assertEqual("2|3", discover.kwargs["with_companies"])
-        self.assertEqual([2], found[0]["_matched_company_ids"])
-
     def test_platform_filter_skips_unverified_local_results_and_uses_discovery(self):
         local = candidate("movie-42")
         discovered = candidate("movie-42", source="web")
         discovered.update({
             "_matched_watch_provider_ids": [8],
-            "_matched_company_ids": [],
             "providers": ["Netflix"],
         })
         catalog = self.local_index(local)

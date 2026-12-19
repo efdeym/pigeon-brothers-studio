@@ -134,13 +134,15 @@ interface Buzz {
       )}
       <div className="mt-3 rounded-sm border-l-4 border-amber bg-amber/10 p-2 text-sm">
         <span className="font-display text-xs tracking-wider text-amber">
-          {nowShowing ? "VİZYONDA: " : lang === "Turkish" ? "SENİN İÇİN NEDEN UYGUN: " : "WHY IT FITS YOU: "}
+          {nowShowing
+            ? lang === "Turkish" ? "VİZYONDA: " : "NOW SHOWING: "
+            : lang === "Turkish" ? "SENİN İÇİN NEDEN UYGUN: " : "WHY IT FITS YOU: "}
         </span>
         {t.why}
       </div>
       <p className="mt-2 text-xs text-cream/75">{t.synopsis}</p>
 
-      {!nowShowing && <div className="mt-3 flex flex-wrap gap-1.5">
+      <div className="mt-3 flex flex-wrap gap-1.5">
         <a className={link} href={`https://www.google.com/search?q=${query}`} target="_blank" rel="noreferrer">🔎 Google</a>
         <a className={link} href={imdbUrl} target="_blank" rel="noreferrer">IMDb</a>
         <a className={link} href={lbUrl} target="_blank" rel="noreferrer">Letterboxd</a>
@@ -149,7 +151,7 @@ interface Buzz {
             ? lang === "Turkish" ? "Yorumlar aranıyor…" : "Searching…"
             : lang === "Turkish" ? "İzleyiciler ne diyor?" : "What do people say?"}
         </button>
-      </div>}
+      </div>
       {t.providers && t.providers.length > 0 && (
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
           <span className="text-[10px] text-cream/55">
@@ -234,7 +236,9 @@ interface Buzz {
             saved ? "border-amber bg-amber text-black" : "border-gold/60 text-gold hover:bg-gold/10"
           }`}
         >
-          🍿 {saved ? "Kaydedildi" : "İzleme listesi"}
+          🍿 {saved
+            ? lang === "Turkish" ? "Kaydedildi" : "Saved"
+            : lang === "Turkish" ? "İzleme listesi" : "Watchlist"}
         </button>
       )}
 
