@@ -34,6 +34,15 @@ class TestFilmAPI(unittest.TestCase):
         self.client = TestClient(app)
         self.addCleanup(self.client.close)
 
+    def test_web_candidates_are_allowed_only_for_explicit_movie_requests(self):
+        from main import _candidate_source_allowed
+
+        web_pick = {"source": "web"}
+        self.assertTrue(
+            _candidate_source_allowed(web_pick, {"movie_query": "spiderman"}, True)
+        )
+        self.assertFalse(_candidate_source_allowed(web_pick, {}, True))
+
     def feedback(self, title_id, title, action):
         return self.client.post(
             "/api/feedback",

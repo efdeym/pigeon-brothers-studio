@@ -56,6 +56,69 @@ class TestPersonPreference(unittest.TestCase):
                 self.assertEqual("Cem Yılmaz", state["filters"]["person"])
                 self.assertEqual("cast", state["filters"]["person_role"])
 
+    def test_turkish_having_phrase_resolves_actor_or_reports_no_match(self):
+        phrase = "bana içinde hakan altunun olduğu bir film öner"
+        with patch.object(chat.rec, "facets", return_value={"genres": self.genres}), patch.object(
+            chat.rec, "search_person", return_value=[]
+        ), patch.object(chat.rec, "people_in_text", return_value=[]), patch.object(
+            chat.rec, "pick_model", return_value=None
+        ):
+            result = chat.run("start", phrase, "", {}, "Turkish", {}, "normal")
+
+        self.assertIn("Bu isimde bir oyuncu bulamadım", result["reply"])
+        self.assertEqual("hakan altun", result["state"]["pending_person"]["query"])
+        self.assertNotIn("persons", result["filters"])
+
+    def test_bare_unknown_person_name_is_checked_instead_of_recommended(self):
+        with patch.object(chat.rec, "facets", return_value={"genres": self.genres}), patch.object(
+            chat.rec, "search_person", return_value=[]
+        ), patch.object(chat.rec, "people_in_text", return_value=[]), patch.object(
+            chat.rec, "pick_model", return_value=None
+        ):
+            result = chat.run("start", "hakan altun", "", {}, "Turkish", {}, "normal")
+
+        self.assertIn("Bu isimde bir oyuncu bulamadım", result["reply"])
+        self.assertFalse(result["ready"])
+
+    def test_actor_and_movie_series_are_combined_and_mood_is_deferred(self):
+        with patch.object(chat.rec, "facets", return_value={"genres": self.genres}), patch.object(
+            chat.rec, "people_in_text", return_value=["Tom Holland"]
+        ), patch.object(
+            chat.rec, "search_person", return_value=["Tom Holland"]
+        ), patch.object(
+            chat.rec, "resolve_movie_request", return_value=(1, 2, 3)
+        ) as resolve_title, patch.object(chat.rec, "pick_model", return_value=None):
+            result = chat.run(
+                "start", "tom holland spiderman filmi öner", "", {}, "Turkish", {}, "normal"
+            )
+
+        self.assertEqual("spiderman", resolve_title.call_args.args[0])
+        self.assertEqual("Tom Holland", result["filters"]["person"])
+        self.assertEqual([1, 2, 3], result["filters"]["include_movie_ids"])
+        self.assertEqual("spiderman", result["filters"]["movie_query"])
+        self.assertIn("Tom Holland", result["reply"])
+        self.assertIn("film/seri: spiderman", result["reply"])
+        self.assertEqual("mood", result["state"]["slot"])
+        self.assertNotIn("mood", result["state"]["asked"])
+
+    def test_initial_film_request_waits_for_mood_but_explicit_mood_advances(self):
+        with patch.object(chat.rec, "facets", return_value={"genres": self.genres}), patch.object(
+            chat.rec, "pick_model", return_value=None
+        ):
+            request = chat.run("start", "bana film öner", "", {}, "Turkish", {}, "normal")
+            self.assertEqual("mood", request["state"]["slot"])
+            self.assertNotIn("mood", request["state"]["asked"])
+            self.assertEqual("Bu akşam nasıl bir ruh halindesin?", request["reply"])
+            skipped = chat.run(
+                "answer", "Fark etmez", "", request["state"], "Turkish", {}, "normal"
+            )
+            explicit = chat.run("start", "bana romantik film öner", "", {}, "Turkish", {}, "normal")
+
+        self.assertEqual("age", skipped["state"]["slot"])
+        self.assertIn("mood", skipped["state"]["skipped"])
+        self.assertEqual("age", explicit["state"]["slot"])
+        self.assertIn("mood", explicit["state"]["asked"])
+
     def test_two_named_actors_are_resolved_separately_and_confirmed_together(self):
         state = chat.new_state("normal")
         people = ["Cem Yılmaz", "Yılmaz Erdoğan"]

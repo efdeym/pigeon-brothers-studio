@@ -68,15 +68,25 @@ class WhyExplanationTests(unittest.TestCase):
         why = rec.template_why(item, "English", filters=filters)
         self.assertIn("an action film", why.casefold())
         self.assertIn("2009–2010", why)
-        self.assertIn("98-minute runtime", why)
         self.assertIn("Robert Pattinson", why)
+        self.assertNotIn("runtime", why.casefold())
+        self.assertNotIn("rating", why.casefold())
+        self.assertNotIn("country", why.casefold())
         self.assertLessEqual(len(re.findall(r"[.!?](?:\s|$)", why)), 2)
 
         turkish = rec.template_why(item, "Turkish", filters=filters)
         self.assertIn("Aksiyon", turkish)
         self.assertIn("2009–2010", turkish)
-        self.assertIn("98 dk", turkish)
 
+    def test_requested_director_and_all_actual_genres_are_used(self):
+        item = candidate(genres="Drama|Thriller|Crime")
+        item["director"] = "Jane Doe"
+        why = rec.template_why(
+            item, "Turkish", filters={"directors": ["Jane Doe"]}
+        )
+
+        self.assertIn("Türleri Dram / Gerilim / Suç", why)
+        self.assertIn("İstediğin yönetmen Jane Doe", why)
     def test_why_references_liked_movie_aspect_and_selected_zodiac_vibe(self):
         item = candidate(genres="Drama")
         taste = "films like Amelie (2001; genres: Comedy)"
@@ -175,7 +185,7 @@ class WhyExplanationTests(unittest.TestCase):
                 "The Quiet Summer", 2020, "mock", "English", 321
             )
 
-        self.assertEqual({"summary": "", "sources": []}, result)
+        self.assertEqual({"summary": "No reviews found.", "sources": []}, result)
 
     def test_turkish_card_localizes_genres_and_country_but_preserves_names(self):
         item = candidate()
@@ -226,6 +236,10 @@ class WhyExplanationTests(unittest.TestCase):
                 "title": "The Quiet Summer review by Jane Doe",
                 "body": "A warm and gentle film.",
                 "href": "https://example.test/review",
+            }, {
+                "title": "Local development page",
+                "body": "This is not a review.",
+                "href": "http://localhost:5173/review",
             }]
             first = rec.buzz(
                 item["title"], item["year"], "mock", "Turkish", 789, ["Jane Doe"]
@@ -240,10 +254,29 @@ class WhyExplanationTests(unittest.TestCase):
         self.assertIn("Eleştirmenler", first["sources"][0]["title"])
         self.assertIn("Jane Doe", first["sources"][0]["title"])
         self.assertEqual("https://example.test/review", first["sources"][0]["href"])
+        self.assertEqual(1, len(first["sources"]))
         ddgs.return_value.text.assert_called_once()
         self.assertEqual(3, len(prompts))
+        self.assertIn("A warm and gentle film.", prompts[0])
+        self.assertNotIn("The Quiet Summer review by Jane Doe", prompts[0])
+        self.assertNotIn("localhost", prompts[0])
         self.assertNotIn("Jane Doe", prompts[1])
         self.assertNotIn("Jane Doe", prompts[2])
+
+    def test_missing_review_text_returns_explicit_turkish_no_reviews_message(self):
+        with patch.object(rec, "DDGS") as ddgs, patch.object(
+            rec._ollama_client, "chat", create=True
+        ) as ollama_chat:
+            ddgs.return_value.text.return_value = [{
+                "title": "Review result without review text",
+                "body": "",
+                "href": "https://example.test/review",
+            }]
+            result = rec.buzz("The Quiet Summer", 2020, "mock", "Turkish", 789)
+
+        self.assertEqual("Yorum bulunamadı.", result["summary"])
+        self.assertEqual([], result["sources"])
+        ollama_chat.assert_not_called()
 
     def test_hallucinated_cast_and_director_claims_are_not_accepted(self):
         item = candidate()
@@ -255,7 +288,7 @@ class WhyExplanationTests(unittest.TestCase):
 
         self.assertNotIn("Christopher Nolan", picks[0]["why"])
         self.assertNotIn("Zendaya", picks[0]["why"])
-        self.assertIn("Jane Doe", picks[0]["why"])
+        self.assertNotIn("Jane Doe", picks[0]["why"])
 
     def test_unverified_emotional_and_absolute_claims_are_not_accepted(self):
         item = candidate(genres="Romance")
@@ -318,8 +351,8 @@ class WhyExplanationTests(unittest.TestCase):
             _, picks = rec.choose("a family story", "", [item], "mock", "English", 1)
 
         self.assertEqual(rec.template_why(item, "English"), picks[0]["why"])
-        self.assertIn("Comedy", picks[0]["why"])
-        self.assertIn("Drama", picks[0]["why"])
+        self.assertIn("comedy", picks[0]["why"].casefold())
+        self.assertIn("drama", picks[0]["why"].casefold())
 
     def test_turkish_fallback_localizes_genre_names(self):
         item = candidate(genres="Comedy|Drama")
@@ -344,7 +377,7 @@ class WhyExplanationTests(unittest.TestCase):
             )
 
         self.assertIn("Romantik", picks[0]["why"])
-        self.assertIn("Bilim kurgu isteğinle eşleşmiyor", picks[0]["why"])
+        self.assertIn("istediğin Bilim kurgu türüyle eşleşmiyor", picks[0]["why"])
         self.assertNotIn("Romance", picks[0]["why"])
 
     def test_invalid_llm_response_falls_back_to_candidate_template(self):

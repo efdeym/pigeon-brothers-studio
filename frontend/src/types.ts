@@ -52,6 +52,8 @@ export interface Filters {
   required_themes?: string[];
   exclude_themes?: string[];
   exclude_collections?: string[];
+  include_movie_ids?: number[];
+  movie_query?: string;
   exclude_people?: string[];
   country?: string;
   countries?: string[];

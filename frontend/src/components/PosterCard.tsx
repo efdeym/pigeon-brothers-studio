@@ -60,7 +60,15 @@ interface Buzz {
       });
       setBuzz({
         summary: r.summary || (lang === "Turkish" ? "Yorum bulunamadı." : "No opinions found."),
-        sources: r.sources,
+        sources: r.sources?.filter((source) => {
+          try {
+            const url = new URL(source.href);
+            return ["http:", "https:"].includes(url.protocol)
+              && !["localhost", "127.0.0.1", "::1"].includes(url.hostname);
+          } catch {
+            return false;
+          }
+        }),
       });
     } catch (e) {
       console.error("Review summary request failed", e);

@@ -78,6 +78,41 @@ class PassesFilterTests(unittest.TestCase):
     def test_genre_mismatch_fails(self):
         self.check_passes(False, movie(), {"genres": ["Horror"]})
 
+    def test_requested_movie_ids_are_an_exact_hard_filter(self):
+        filters = {"movie_query": "spiderman", "include_movie_ids": [1, 2, 3]}
+        self.check_passes(True, movie(tmdb_id=2), filters)
+        self.check_passes(False, movie(tmdb_id=4), filters)
+        self.check_passes(False, movie(), filters)
+
+    def test_movie_request_resolves_collection_parts_from_tmdb(self):
+        def tmdb_response(path, **params):
+            if path == "/search/collection":
+                return {"results": [{"id": 99, "name": "Spider-Man Collection"}]}
+            if path == "/collection/99":
+                return {"parts": [{"id": 1}, {"id": 2}, {"id": 3}]}
+            if path == "/search/movie":
+                return {"results": [
+                    {"id": 3, "title": "Spider-Man"},
+                    {"id": 4, "title": "Spider-Man: Homecoming"},
+                    {"id": 5, "title": "Spider-Man: Far From Home"},
+                    {"id": 6, "title": "Spider-Man: No Way Home"},
+                    {"id": 7, "title": "Unrelated"},
+                ]}
+            self.fail(f"Unexpected TMDB path: {path}")
+
+        rec._resolve_collection_movie_ids.cache_clear()
+        with patch.object(rec, "titles_search", return_value=[]), patch.object(
+            rec, "_local_collection_movie_ids", return_value=()
+        ), patch.object(rec, "web_status", return_value="ok"), patch.object(
+            rec, "tmdb_get", side_effect=tmdb_response
+        ) as tmdb_get:
+            ids = rec.resolve_movie_request("spiderman")
+
+        self.assertEqual((1, 2, 3, 4, 5, 6), ids)
+        paths = [call.args[0] for call in tmdb_get.call_args_list]
+        self.assertIn("/search/collection", paths)
+        self.assertIn("/search/movie", paths)
+
     def test_mood_genre_and_selected_genre_are_both_required(self):
         filters = {"mood_genres": ["Comedy"], "genres": ["Thriller"]}
         self.check_passes(False, movie(genres="Thriller"), filters)

@@ -176,22 +176,9 @@ const initialChatState = (flow: "normal" | "undecided"): Record<string, unknown>
 
 const moodQuestion = (lang: Lang): Extract<ItemBody, { kind: "bot" }> => ({
   kind: "bot",
-  text: (() => {
-    const variants = lang === "Turkish"
-      ? [
-          "İyi akşamlar, sinemasever! Projektör hazır, perde senin. Bu akşam ruh haline hangi hikâye eşlik etsin?",
-          "Güvercin Kardeşler Sineması'na hoş geldin; bu akşam hangi duygunun peşindeyiz?",
-          "Salonun ışıkları kısılıyor, projektör hazır. Bu akşam nasıl bir ruh halindesin?",
-          "Sinemamızda yerin hazır. Bu akşam sana eşlik edecek film nasıl bir his bıraksın?",
-        ]
-      : [
-          "Good evening, film lover! The projector is ready and the screen is yours. What kind of story suits your mood tonight?",
-          "Welcome to Pigeon Brothers Studio. What feeling are we looking for in tonight's feature?",
-          "The house lights are dimming and the projector is ready. What mood are you in tonight?",
-          "Make yourself at home in our cinema. What kind of feeling should tonight's film leave you with?",
-        ];
-    return variants[Math.floor(Math.random() * variants.length)];
-  })(),
+  text: lang === "Turkish"
+    ? "Bu akşam nasıl bir ruh halindesin?"
+    : "What mood are you in tonight?",
   chips: [
     { id: "laugh", label: lang === "Turkish" ? "😂 Güldür beni" : "😂 Make me laugh" },
     { id: "cry", label: lang === "Turkish" ? "😢 Biraz ağlat" : "😢 A little cry" },
@@ -200,15 +187,6 @@ const moodQuestion = (lang: Lang): Extract<ItemBody, { kind: "bot" }> => ({
     { id: "mind", label: lang === "Turkish" ? "🧠 Kafa karıştırsın" : "🧠 Mind-bending" },
   ],
 });
-
-function isInitialGreetingReply(reply: string): boolean {
-  return [
-    "Hi! What would you like to watch?",
-    "I'm good, thanks! What would you like to watch?",
-    "Selam! Ne izlemek istersin?",
-    "İyiyim, teşekkürler! Sen ne izlemek istersin?",
-  ].includes(reply.trim());
-}
 
 function Bubble({ who, children }: { who: "bot" | "user"; children: React.ReactNode }) {
   return (
@@ -769,8 +747,6 @@ const setYears = (a?: number, b?: number) => {
   };
   // ---- chat (instant: fixed questions, no LLM) ----
   const chatCall = async (action: "start" | "answer" | "refine" | "pick", text = "", chipId = "") => {
-    const hasInitialQuestion = action === "start" && Boolean(text.trim());
-    if (hasInitialQuestion) push(moodQuestion(langRef.current));
     setThinking(true);
     try {
       const res = await sendChat({
@@ -795,15 +771,21 @@ const setYears = (a?: number, b?: number) => {
       lastTaste.current = res.taste;
       res.exclude_ids.forEach((id) => shown.current.add(id));
       if (res.reply) {
+        const moodQuestionText = langRef.current === "Turkish"
+          ? "Bu akşam nasıl bir ruh halindesin?"
+          : "What mood are you in tonight?";
+        const questionAlreadyShown = items.some(
+          (item) => item.kind === "bot" && item.text === moodQuestionText
+        );
+        const replyText = questionAlreadyShown
+          ? res.reply.replace(new RegExp(`\\n*${moodQuestionText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`), "").trim()
+          : res.reply;
         const reply: ItemBody = {
           kind: "bot",
-          text: res.reply,
+          text: replyText,
           chips: res.ready ? undefined : res.chips,
         };
-        if (hasInitialQuestion) {
-          if (!isInitialGreetingReply(res.reply)) push(reply);
-        }
-        else if (action !== "start" || text.trim()) push(reply);
+        if ((action !== "start" || text.trim()) && replyText) push(reply);
       }
       setThinking(false);
       if (res.ready) {

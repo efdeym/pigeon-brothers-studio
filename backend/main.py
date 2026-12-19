@@ -64,6 +64,8 @@ class Filters(BaseModel):
     exclude_genres: list[str] = []
     exclude_themes: list[str] = []
     exclude_collections: list[str] = []
+    include_movie_ids: list[int] = []
+    movie_query: str | None = None
     exclude_people: list[str] = []
     required_themes: list[str] = []
     genres_all: bool = False       # True: seçilen türlerin HEPSİ gerekli
@@ -90,6 +92,12 @@ def active(f: Filters) -> dict:
             else value
         )
     }
+
+
+def _candidate_source_allowed(pick: dict, filters: dict, has_local_index: bool) -> bool:
+    if pick.get("source") == "web":
+        return bool(filters.get("movie_query"))
+    return not has_local_index or rec.is_in_local_catalog(pick)
 
 
 class RecommendIn(BaseModel):
@@ -579,10 +587,8 @@ def recommend(body: RecommendIn):
         candidate_filters = rec.filters_without_relaxations(
             effective_filters, relaxed_groups
         )
-        if (
-            pick.get("source") != "web"
-            and rec.passes(pick, candidate_filters)
-            and (not has_local_index or rec.is_in_local_catalog(pick))
+        if rec.passes(pick, candidate_filters) and _candidate_source_allowed(
+            pick, effective_filters, has_local_index
         ):
             valid_picks.append(pick)
     picks = valid_picks
